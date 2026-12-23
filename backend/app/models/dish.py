@@ -30,3 +30,5 @@ class Dish(Base):
     rating: Mapped[float] = mapped_column(Float, nullable=False)
 
     restaurant: Mapped["Restaurant"] = relationship(back_populates="dishes")
+    cart_items: Mapped[list["CartItem"]] = relationship(back_populates="dish")
+    order_items: Mapped[list["OrderItem"]] = relationship(back_populates="dish")

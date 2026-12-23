@@ -23,3 +23,5 @@ class Restaurant(Base):
         back_populates="restaurant",
         cascade="all, delete-orphan",
     )
+    carts: Mapped[list["Cart"]] = relationship(back_populates="restaurant")
+    orders: Mapped[list["Order"]] = relationship(back_populates="restaurant")

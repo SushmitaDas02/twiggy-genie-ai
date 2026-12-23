@@ -15,12 +15,15 @@ MCP Python server using streamable HTTP.
 - User signup, login, and authenticated profile management
 - Argon2id password hashing and expiring JWT access tokens
 - Fresh evaluation users from `POST /api/eval/token`
+- Restaurant discovery, detail, and menu APIs
+- Authenticated cart add, update, remove, view, and clear operations
+- Backend-calculated checkout preview and order placement
+- Order listing, detail, tracking, cancellation, and lifecycle transitions
+- Order-item price snapshots and cart clearing after successful placement
 
 ## Planned features
 
-- User registration, login, and profiles
-- Restaurant/menu search and cart management
-- Preview, confirmation, placement, cancellation, and lifecycle tracking
+- Preview confirmation IDs and explicit confirmation workflow
 - Gemini Genie agent with MCP tool calls
 - MCP bearer authentication and all required MCP tools
 - Guardrails, evaluation report, and React frontend
@@ -125,6 +128,55 @@ from the token's subject; clients cannot choose another user's profile id.
 The endpoint creates a new, distinct user for every request and returns exactly
 `{"token":"JWT_ACCESS_TOKEN"}`. Use that token as a bearer token with authenticated
 API/MCP operations. The generated user has no public signup credentials.
+
+## Commerce API
+
+All cart and order operations require `Authorization: Bearer <access_token>`.
+The authenticated JWT user owns every cart and order operation; client-supplied
+user ids are never accepted.
+
+### Restaurants and menus
+
+- `GET /api/restaurants` supports `search`, `city`, `cuisine`, `min_rating`,
+  `vegetarian`, `price_min`, `price_max`, `page`, and `page_size`.
+- `GET /api/restaurants/{restaurant_id}` returns a restaurant detail.
+- `GET /api/restaurants/{restaurant_id}/menu` supports `category` and
+  `veg_type` (`veg`, `egg`, or `nonveg`).
+- `GET /api/restaurants/{restaurant_id}/menu/{dish_id}` returns one dish and
+  verifies that it belongs to the requested restaurant.
+
+The official dataset has no dish description or category field. Dish
+`description` is therefore `null`, and `category` filters match the existing
+dish name text without creating a replacement field. Dish `available` is derived
+from the restaurant's official `is_open` value because the dataset has no
+per-dish availability field.
+
+### Cart
+
+- `GET /api/cart`
+- `POST /api/cart/items` with `{"dish_id":"D0001","quantity":2}`
+- `PATCH /api/cart/items/{dish_id}` with `{"quantity":3}`
+- `DELETE /api/cart/items/{dish_id}`
+- `DELETE /api/cart`
+
+The backend recalculates every subtotal from the current dish price. A cart
+cannot mix restaurants, and quantities must be positive.
+
+### Orders
+
+- `POST /api/orders/preview` returns the backend-calculated checkout preview.
+- `POST /api/orders` creates an order and clears the cart only after commit.
+- `GET /api/orders` lists the authenticated user's orders.
+- `GET /api/orders/{order_id}` returns one owned order.
+- `GET /api/orders/{order_id}/track` returns the current status.
+- `POST /api/orders/{order_id}/cancel` cancels an eligible order.
+
+Order placement rejects empty carts, closed restaurants, unavailable dishes,
+and inconsistent cart contents. Order items store name, price, quantity, and
+subtotal snapshots.
+
+The Phase 3 preview is intentionally basic. The later MCP/agent phase adds the
+unexpired preview confirmation ID and explicit confirmation workflow.
 
 ## MCP client configuration
 

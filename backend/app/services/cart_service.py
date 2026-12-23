@@ -1,0 +1,203 @@
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session, joinedload, selectinload
+
+from app.models.cart import Cart, CartItem
+from app.models.dish import Dish
+from app.schemas.commerce import CartItemRead, CartRead, ClearCartResponse
+from app.services.errors import CommerceError
+
+
+def _cart_query():
+    return select(Cart).options(
+        joinedload(Cart.restaurant),
+        selectinload(Cart.items).joinedload(CartItem.dish).joinedload(Dish.restaurant),
+    )
+
+
+def _cart_to_schema(cart: Cart) -> CartRead:
+    items = [
+        CartItemRead(
+            dish_id=item.dish_id,
+            name=item.dish.name,
+            quantity=item.quantity,
+            unit_price=item.dish.price,
+            subtotal=item.dish.price * item.quantity,
+            available=item.dish.restaurant.is_open,
+        )
+        for item in sorted(cart.items, key=lambda item: item.dish_id)
+    ]
+    return CartRead(
+        restaurant_id=cart.restaurant_id,
+        restaurant_name=cart.restaurant.name if cart.restaurant else None,
+        items=items,
+        subtotal=sum(item.subtotal for item in items),
+    )
+
+
+def _commit(db: Session) -> None:
+    try:
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise CommerceError(500, "Could not update cart") from exc
+
+
+def _load_cart(db: Session, user_id: str) -> Cart | None:
+    return db.scalar(_cart_query().where(Cart.user_id == user_id))
+
+
+def _lock_cart(db: Session, user_id: str) -> Cart | None:
+    return db.scalar(
+        select(Cart)
+        .where(Cart.user_id == user_id)
+        .with_for_update()
+    )
+
+
+def _load_dish(db: Session, dish_id: str) -> Dish:
+    dish = db.scalar(
+        select(Dish)
+        .options(joinedload(Dish.restaurant))
+        .where(Dish.id == dish_id)
+    )
+    if dish is None:
+        raise CommerceError(404, "Dish not found")
+    if not dish.restaurant.is_open:
+        raise CommerceError(409, "Dish is unavailable")
+    return dish
+
+
+def view_cart(db: Session, user_id: str) -> CartRead:
+    cart = _load_cart(db, user_id)
+    if cart is None:
+        return CartRead(
+            restaurant_id=None,
+            restaurant_name=None,
+            items=[],
+            subtotal=0,
+        )
+    return _cart_to_schema(cart)
+
+
+def add_to_cart(
+    db: Session,
+    *,
+    user_id: str,
+    dish_id: str,
+    quantity: int,
+) -> CartRead:
+    dish = _load_dish(db, dish_id)
+    cart = _lock_cart(db, user_id)
+    if cart is None:
+        cart = Cart(user_id=user_id, restaurant_id=dish.restaurant_id)
+        db.add(cart)
+        try:
+            db.flush()
+        except IntegrityError as exc:
+            db.rollback()
+            cart = _lock_cart(db, user_id)
+            if cart is None:
+                raise CommerceError(500, "Could not create cart") from exc
+    elif cart.restaurant_id is None:
+        cart.restaurant_id = dish.restaurant_id
+    elif cart.restaurant_id != dish.restaurant_id:
+        raise CommerceError(
+            409,
+            "Cart contains dishes from another restaurant; clear it first",
+        )
+
+    item = db.scalar(
+        select(CartItem).where(
+            CartItem.cart_id == cart.id,
+            CartItem.dish_id == dish_id,
+        )
+    )
+    if item is None:
+        db.add(CartItem(cart_id=cart.id, dish_id=dish_id, quantity=quantity))
+    else:
+        item.quantity += quantity
+    _commit(db)
+
+    updated = _load_cart(db, user_id)
+    if updated is None:
+        raise CommerceError(500, "Could not load updated cart")
+    return _cart_to_schema(updated)
+
+
+def update_cart_item(
+    db: Session,
+    *,
+    user_id: str,
+    dish_id: str,
+    quantity: int,
+) -> CartRead:
+    cart = _lock_cart(db, user_id)
+    if cart is None:
+        raise CommerceError(404, "Cart item not found")
+
+    item = db.scalar(
+        select(CartItem)
+        .options(joinedload(CartItem.dish).joinedload(Dish.restaurant))
+        .where(CartItem.cart_id == cart.id, CartItem.dish_id == dish_id)
+        .with_for_update()
+    )
+    if item is None:
+        raise CommerceError(404, "Cart item not found")
+    if not item.dish.restaurant.is_open:
+        raise CommerceError(409, "Dish is unavailable")
+
+    item.quantity = quantity
+    _commit(db)
+    updated = _load_cart(db, user_id)
+    if updated is None:
+        raise CommerceError(500, "Could not load updated cart")
+    return _cart_to_schema(updated)
+
+
+def remove_cart_item(
+    db: Session,
+    *,
+    user_id: str,
+    dish_id: str,
+) -> CartRead:
+    cart = _lock_cart(db, user_id)
+    if cart is None:
+        raise CommerceError(404, "Cart item not found")
+
+    item = db.scalar(
+        select(CartItem)
+        .where(CartItem.cart_id == cart.id, CartItem.dish_id == dish_id)
+        .with_for_update()
+    )
+    if item is None:
+        raise CommerceError(404, "Cart item not found")
+
+    cart_id = item.cart_id
+    db.delete(item)
+    db.flush()
+    remaining = db.scalar(
+        select(func.count()).select_from(CartItem).where(CartItem.cart_id == cart_id)
+    )
+    if remaining == 0:
+        cart = db.get(Cart, cart_id)
+        if cart is not None:
+            cart.restaurant_id = None
+    _commit(db)
+
+    updated = _load_cart(db, user_id)
+    if updated is None:
+        raise CommerceError(500, "Could not load updated cart")
+    return _cart_to_schema(updated)
+
+
+def clear_cart(db: Session, *, user_id: str) -> ClearCartResponse:
+    cart = _lock_cart(db, user_id)
+    if cart is None:
+        return ClearCartResponse()
+
+    for item in db.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all():
+        db.delete(item)
+    cart.restaurant_id = None
+    _commit(db)
+    return ClearCartResponse()

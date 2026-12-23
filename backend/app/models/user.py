@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, Index, String
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
 
 from app.database import Base
@@ -44,3 +44,10 @@ class User(Base):
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
     )
+
+    cart: Mapped["Cart | None"] = relationship(
+        back_populates="user",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+    orders: Mapped[list["Order"]] = relationship(back_populates="user")

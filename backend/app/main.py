@@ -6,6 +6,9 @@ from app.config import get_settings
 from app.database import Base, engine
 import app.models  # noqa: F401 - registers SQLAlchemy models
 from app.api.auth import router as auth_router
+from app.api.cart import router as cart_router
+from app.api.orders import router as orders_router
+from app.api.restaurants import router as restaurant_router
 
 
 @asynccontextmanager
@@ -21,6 +24,9 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Twiggy Genie API", version="0.2.0", lifespan=lifespan)
 app.include_router(auth_router)
+app.include_router(restaurant_router)
+app.include_router(cart_router)
+app.include_router(orders_router)
 
 
 @app.get("/api/health")

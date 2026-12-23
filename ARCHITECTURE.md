@@ -42,12 +42,46 @@ creation/update timestamps. Diet and positive-budget checks are enforced at the
 database layer. Email is unique/indexed, and city/diet are indexed for profile
 and future discovery queries.
 
-Cart, order, and confirmation entities will be implemented in later phases.
+`carts` has one row per user and an optional restaurant. `cart_items` references
+the cart and dish, stores a positive quantity, and has a unique cart/dish
+constraint. `orders` stores the user, restaurant, status, subtotal, delivery fee,
+final total, delivery address, and timestamps. `order_items` stores immutable
+name, price, quantity, and subtotal snapshots and optionally references the
+original dish.
+
+Email, user/cart ownership, restaurant/dish relationships, status values,
+positive quantities, and non-negative totals are enforced through database
+constraints and SQLAlchemy relationships. Order final totals must equal item
+subtotal plus delivery fee, and order-item subtotals must equal price multiplied
+by quantity.
 
 ## API communication
 
 The frontend calls FastAPI over HTTP/JSON. Genie and external MCP clients call
 the same commerce services through MCP tool handlers.
+
+Phase 3 HTTP routes are grouped into restaurant discovery/menu, authenticated
+cart, and authenticated order routers. Each protected route resolves the user
+from the bearer token and passes that user id to the service layer. No route
+accepts a frontend-supplied user id.
+
+Restaurant queries use server-side filtering and pagination. Cart and order
+services load current dish prices and never accept prices from clients.
+
+## Cart and order flow
+
+1. `POST /api/cart/items` validates the dish and availability, creates or loads
+   the authenticated user's cart, and rejects a different restaurant.
+2. Cart reads and mutations are scoped by `Cart.user_id`.
+3. `POST /api/orders/preview` validates the cart and recalculates all amounts.
+4. `POST /api/orders` locks the cart row where supported, validates the
+   restaurant and dishes again, creates order/order-item snapshots, clears the
+   cart, and commits as one transaction.
+5. Order reads, tracking, and cancellation always filter by the authenticated
+   user id.
+
+The Phase 3 preview has no confirmation id. A later phase will add a
+backend-owned, short-lived confirmation record before placement.
 
 ## MCP tool flow
 
@@ -75,7 +109,8 @@ bearer token.
 
 Preview will create a short-lived, signed or database-backed confirmation id.
 Placement must validate ownership, expiry, restaurant, cart contents, and total
-before creating an order.
+before creating an order. Phase 3 keeps the placement flow extensible but does
+not yet require this confirmation id.
 
 ## Guardrail implementation
 
@@ -88,3 +123,7 @@ access independently of model instructions.
 - SQLite enables a zero-service local setup; PostgreSQL is used for production.
 - SQLAlchemy JSON fields preserve portable allergen lists and JSONB on PostgreSQL.
 - Official dataset ids are retained as primary keys for competition compatibility.
+- The official dish dataset has no description, category, or per-dish
+  availability field. The API returns a null description, filters category by
+  existing dish-name text, and derives availability from the restaurant's
+  `is_open` value.
