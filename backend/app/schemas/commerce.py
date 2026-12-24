@@ -44,6 +44,13 @@ class DishRead(BaseModel):
     available: bool
 
 
+class DishListResponse(BaseModel):
+    items: list[DishRead]
+    total: int
+    page: int
+    page_size: int
+
+
 class CartItemAdd(BaseModel):
     dish_id: str = Field(min_length=1, max_length=16)
     quantity: int = Field(gt=0, le=100)

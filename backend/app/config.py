@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     mcp_bearer_token: str = ""
     jwt_secret_key: str = ""
     jwt_algorithm: str = "HS256"
+    mcp_issuer_url: str = "http://127.0.0.1:8000"
+    mcp_resource_server_url: str = "http://127.0.0.1:8000/mcp"
     app_env: str = "development"
 
     model_config = SettingsConfigDict(

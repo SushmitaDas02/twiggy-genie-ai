@@ -20,12 +20,14 @@ MCP Python server using streamable HTTP.
 - Backend-calculated checkout preview and order placement
 - Order listing, detail, tracking, cancellation, and lifecycle transitions
 - Order-item price snapshots and cart clearing after successful placement
+- Authenticated MCP Streamable HTTP server at `/mcp`
+- MCP tools for restaurant search, menu retrieval, cart addition, and cart viewing
 
 ## Planned features
 
 - Preview confirmation IDs and explicit confirmation workflow
 - Gemini Genie agent with MCP tool calls
-- MCP bearer authentication and all required MCP tools
+- Remaining MCP order tools and preview confirmation workflow
 - Guardrails, evaluation report, and React frontend
 
 ## Technology stack
@@ -178,9 +180,66 @@ subtotal snapshots.
 The Phase 3 preview is intentionally basic. The later MCP/agent phase adds the
 unexpired preview confirmation ID and explicit confirmation workflow.
 
-## MCP client configuration
+## MCP server
 
-Pending implementation of the `/mcp` streamable HTTP endpoint and bearer authentication.
+The official MCP Python SDK (`mcp 1.30.0`) exposes a stateless Streamable HTTP
+server at `http://127.0.0.1:8000/mcp`. The endpoint is mounted into the existing
+FastAPI application and uses the existing JWT signing secret and active-user
+lookup.
+
+Start the backend:
+
+```powershell
+cd backend
+uvicorn app.main:app --reload
+```
+
+Create a bearer token through `POST /api/auth/login` or `POST /api/eval/token`.
+Send it as `Authorization: Bearer <JWT>` for every MCP request. Missing,
+malformed, expired, or inactive-user tokens receive a 401 response.
+
+Local MCP client configuration example:
+
+```json
+{
+  "mcpServers": {
+    "twiggy": {
+      "url": "http://127.0.0.1:8000/mcp",
+      "headers": {
+        "Authorization": "Bearer <JWT>"
+      }
+    }
+  }
+}
+```
+
+The MCP server currently exposes exactly four tools:
+
+- `search_restaurants`
+  - `search`, `city`, `cuisine`, `vegetarian`, `min_rating`, `price_min`,
+    `price_max`, `page`, `page_size`
+- `get_menu`
+  - required `restaurant_id`; optional `category`, `veg_type`, `page`,
+    `page_size`
+- `add_to_cart`
+  - required `dish_id`, `quantity`
+- `view_cart`
+  - no arguments
+
+All tool input schemas reject additional properties. The server returns
+structured Pydantic results and reuses the existing restaurant, menu, and cart
+services. It does not accept `user_id` or frontend-supplied prices.
+
+Current dietary limitation: user profiles support `veg`, `nonveg`, `jain`, and
+`eggetarian`. The official dish dataset uses `veg_type` (`veg`, `egg`, `nonveg`)
+and `jain_friendly`. The current MCP cart tools do not yet enforce dietary or
+allergen restrictions. `add_to_cart` validates dish existence, availability,
+quantity, and the single-restaurant rule, but it does not compare a dish against
+the authenticated user's diet, allergens, or Jain preference. Do not treat
+dietary safety as implemented until backend guardrails are added and tested.
+
+The remaining `preview_order`, `place_order`, `track_order`, and `cancel_order`
+tools are intentionally not implemented in this phase.
 
 ## Deployment
 

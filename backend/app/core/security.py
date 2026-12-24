@@ -26,6 +26,41 @@ def verify_password(password: str, password_hash: str) -> bool:
     return password_hasher.verify(password, password_hash)
 
 
+def decode_access_token(token: str) -> dict[str, Any] | None:
+    settings = get_settings()
+    if len(settings.jwt_secret_key.encode("utf-8")) < 32:
+        return None
+    try:
+        claims = jwt.decode(
+            token,
+            settings.jwt_secret_key,
+            algorithms=[settings.jwt_algorithm],
+            options={"require": ["sub", "exp", "iat", "type"]},
+        )
+    except jwt.InvalidTokenError:
+        return None
+    if claims.get("type") != "access":
+        return None
+    return claims
+
+
+def resolve_user_from_claims(
+    claims: dict[str, Any],
+    db: Session,
+) -> User | None:
+    user = db.scalar(select(User).where(User.id == claims["sub"]))
+    if user is None or not user.is_active:
+        return None
+    return user
+
+
+def resolve_user_from_access_token(token: str, db: Session) -> User | None:
+    claims = decode_access_token(token)
+    if claims is None:
+        return None
+    return resolve_user_from_claims(claims, db)
+
+
 def create_access_token(user_id: str, expires_delta: timedelta | None = None) -> str:
     settings = get_settings()
     if len(settings.jwt_secret_key.encode("utf-8")) < 32:
@@ -53,24 +88,9 @@ def get_current_user(
         detail="Invalid or expired access token",
         headers={"WWW-Authenticate": "Bearer"},
     )
-    settings = get_settings()
-    if credentials is None or len(settings.jwt_secret_key.encode("utf-8")) < 32:
+    if credentials is None:
         raise unauthorized
-
-    try:
-        claims = jwt.decode(
-            credentials.credentials,
-            settings.jwt_secret_key,
-            algorithms=[settings.jwt_algorithm],
-            options={"require": ["sub", "exp", "iat", "type"]},
-        )
-    except jwt.InvalidTokenError:
-        raise unauthorized from None
-
-    if claims.get("type") != "access":
-        raise unauthorized
-
-    user = db.scalar(select(User).where(User.id == claims["sub"]))
-    if user is None or not user.is_active:
+    user = resolve_user_from_access_token(credentials.credentials, db)
+    if user is None:
         raise unauthorized
     return user

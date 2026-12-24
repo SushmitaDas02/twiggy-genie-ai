@@ -85,8 +85,46 @@ backend-owned, short-lived confirmation record before placement.
 
 ## MCP tool flow
 
-Each tool will resolve the authenticated user, validate inputs, run guardrails,
-perform database mutations only when allowed, and return a typed Pydantic result.
+The official MCP Python SDK creates a stateless Streamable HTTP ASGI application
+and mounts it at `/mcp` inside FastAPI. FastAPI's lifespan starts the SDK session
+manager for each application lifecycle.
+
+The SDK's bearer authentication middleware invokes `JwtTokenVerifier`. The
+verifier reuses `decode_access_token` and `resolve_user_from_claims` from the
+existing authentication module, verifies signature/expiry/type, and resolves an
+active database user. The SDK stores that authenticated user in its request
+context variable. Tool handlers read the user ID from that context; they never
+accept a user ID from tool arguments.
+
+The four implemented tools call existing commerce services:
+
+- `search_restaurants` -> `restaurant_service.search_restaurants`
+- `get_menu` -> `restaurant_service.list_dishes_page`
+- `add_to_cart` -> `cart_service.add_to_cart`
+- `view_cart` -> `cart_service.view_cart`
+
+Tool inputs are validated by Pydantic and reject additional properties. Results
+use structured Pydantic response models. Commerce errors are converted to
+understandable MCP tool errors.
+
+The MCP server uses `json_response=True`, `stateless_http=True`, and the SDK's
+transport security defaults. It does not expose an OAuth authorization server;
+the existing Twiggy JWT remains the bearer credential.
+
+The current MCP scope is limited to `search_restaurants`, `get_menu`,
+`add_to_cart`, and `view_cart`. The following tools are pending:
+
+- `preview_order`
+- `place_order`
+- `track_order`
+- `cancel_order`
+
+Current dietary limitation: user profiles support `veg`, `nonveg`, `jain`, and
+`eggetarian`, while the official dish dataset uses `veg_type` (`veg`, `egg`,
+`nonveg`) and `jain_friendly`. The current MCP cart tools do not enforce dietary
+or allergen restrictions. Backend guardrails must be implemented and tested
+before the architecture can claim that diet, allergen, or Jain compatibility is
+enforced.
 
 ## Authentication design
 
@@ -104,6 +142,11 @@ token in the competition's `{"token":"..."}` response shape. Evaluation users
 receive an unexposed random password hash; no evaluator credentials are needed.
 Authenticated profile endpoints operate only on the user resolved from the
 bearer token.
+
+For MCP requests, the official SDK `TokenVerifier` performs the same JWT
+signature, expiry, type, active-user, and database lookup checks. The SDK's
+`AuthContextMiddleware` isolates the authenticated user in a context variable
+for each request. No shared global current-user object is used.
 
 ## Confirmation flow
 

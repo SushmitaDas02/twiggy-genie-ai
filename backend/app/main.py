@@ -9,6 +9,7 @@ from app.api.auth import router as auth_router
 from app.api.cart import router as cart_router
 from app.api.orders import router as orders_router
 from app.api.restaurants import router as restaurant_router
+from app.mcp_server.server import mcp_mount
 
 
 @asynccontextmanager
@@ -19,7 +20,8 @@ async def lifespan(_: FastAPI):
             "JWT_SECRET_KEY must contain at least 32 bytes before starting the API"
         )
     Base.metadata.create_all(bind=engine)
-    yield
+    async with mcp_mount.lifespan():
+        yield
 
 
 app = FastAPI(title="Twiggy Genie API", version="0.2.0", lifespan=lifespan)
@@ -27,6 +29,8 @@ app.include_router(auth_router)
 app.include_router(restaurant_router)
 app.include_router(cart_router)
 app.include_router(orders_router)
+app.add_route("/mcp", mcp_mount, methods=["GET", "POST", "DELETE"])
+app.mount("/mcp/", mcp_mount)
 
 
 @app.get("/api/health")

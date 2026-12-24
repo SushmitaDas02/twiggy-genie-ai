@@ -5,6 +5,7 @@ from app.models.dish import Dish
 from app.models.restaurant import Restaurant
 from app.schemas.commerce import (
     DishRead,
+    DishListResponse,
     RestaurantListResponse,
     RestaurantRead,
 )
@@ -124,6 +125,45 @@ def list_dishes(
         dish_to_schema(dish, available=restaurant.is_open)
         for dish in dishes
     ]
+
+
+def list_dishes_page(
+    db: Session,
+    restaurant_id: str,
+    *,
+    category: str | None,
+    veg_type: str | None,
+    page: int,
+    page_size: int,
+) -> DishListResponse:
+    restaurant = get_restaurant_model(db, restaurant_id)
+    query = select(Dish).where(Dish.restaurant_id == restaurant_id)
+    count_query = select(func.count()).select_from(Dish).where(
+        Dish.restaurant_id == restaurant_id
+    )
+    if category:
+        pattern = f"%{category.strip()}%"
+        query = query.where(Dish.name.ilike(pattern))
+        count_query = count_query.where(Dish.name.ilike(pattern))
+    if veg_type:
+        query = query.where(Dish.veg_type == veg_type)
+        count_query = count_query.where(Dish.veg_type == veg_type)
+
+    total = db.scalar(count_query) or 0
+    dishes = db.scalars(
+        query.order_by(Dish.name, Dish.id)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    return DishListResponse(
+        items=[
+            dish_to_schema(dish, available=restaurant.is_open)
+            for dish in dishes
+        ],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
 
 
 def get_dish(db: Session, restaurant_id: str, dish_id: str) -> DishRead:
