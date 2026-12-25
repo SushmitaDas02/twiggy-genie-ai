@@ -21,13 +21,12 @@ MCP Python server using streamable HTTP.
 - Order listing, detail, tracking, cancellation, and lifecycle transitions
 - Order-item price snapshots and cart clearing after successful placement
 - Authenticated MCP Streamable HTTP server at `/mcp`
-- MCP tools for restaurant search, menu retrieval, cart addition, and cart viewing
+- MCP tools for restaurant search, menu retrieval, cart, checkout preview,
+  confirmed order placement, tracking, and cancellation
 
 ## Planned features
 
-- Preview confirmation IDs and explicit confirmation workflow
 - Gemini Genie agent with MCP tool calls
-- Remaining MCP order tools and preview confirmation workflow
 - Guardrails, evaluation report, and React frontend
 
 ## Technology stack
@@ -177,8 +176,9 @@ Order placement rejects empty carts, closed restaurants, unavailable dishes,
 and inconsistent cart contents. Order items store name, price, quantity, and
 subtotal snapshots.
 
-The Phase 3 preview is intentionally basic. The later MCP/agent phase adds the
-unexpired preview confirmation ID and explicit confirmation workflow.
+The commerce API preview is intentionally basic and does not create a
+confirmation ID. The MCP `preview_order` tool adds the persistent, expiring
+confirmation workflow described below.
 
 ## MCP server
 
@@ -213,7 +213,7 @@ Local MCP client configuration example:
 }
 ```
 
-The MCP server currently exposes exactly four tools:
+The MCP server currently exposes exactly eight tools:
 
 - `search_restaurants`
   - `search`, `city`, `cuisine`, `vegetarian`, `min_rating`, `price_min`,
@@ -225,6 +225,16 @@ The MCP server currently exposes exactly four tools:
   - required `dish_id`, `quantity`
 - `view_cart`
   - no arguments
+- `preview_order`
+  - no arguments
+  - calculates the current checkout and creates a secure, expiring confirmation
+- `place_order`
+  - required `confirmation_id`
+  - required `confirmed: true`
+- `track_order`
+  - required `order_id`
+- `cancel_order`
+  - required `order_id`
 
 All tool input schemas reject additional properties. The server returns
 structured Pydantic results and reuses the existing restaurant, menu, and cart
@@ -238,8 +248,33 @@ quantity, and the single-restaurant rule, but it does not compare a dish against
 the authenticated user's diet, allergens, or Jain preference. Do not treat
 dietary safety as implemented until backend guardrails are added and tested.
 
-The remaining `preview_order`, `place_order`, `track_order`, and `cancel_order`
-tools are intentionally not implemented in this phase.
+### MCP checkout confirmation workflow
+
+`preview_order` uses the authenticated user's cart and profile address, recalculates
+current dish prices and totals, and returns a cryptographically unpredictable
+confirmation ID. The raw ID is returned only to the MCP client. The database
+stores only its SHA-256 hash, exact checkout snapshot, ownership, creation and
+expiry timestamps, and consumption/invalidation state.
+
+`CONFIRMATION_EXPIRY_MINUTES` controls the preview lifetime and defaults to 10
+minutes. `place_order` requires both a valid confirmation ID and
+`confirmed: true`. A generated preview is not consent; the backend rejects
+missing or false confirmation indicators.
+
+Before placement, the backend validates confirmation ownership, expiry,
+consumption, cart contents, quantities, prices, restaurant status, dish
+availability, totals, and profile address. Cart mutations invalidate outstanding
+confirmations. Price, address, restaurant, availability, and checkout-total
+changes are detected from the stored snapshot.
+
+Confirmation consumption and order creation occur in one database transaction.
+A conditional database update consumes the confirmation, and a second concurrent
+request cannot consume the same confirmation. If order creation fails, the
+transaction rolls back and the confirmation remains reusable.
+
+`track_order` returns the authenticated user's order details and status.
+`cancel_order` uses the existing order cancellation rules and rejects
+cross-user, delivered, and already cancelled orders.
 
 ## Deployment
 

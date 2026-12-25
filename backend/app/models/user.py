@@ -51,3 +51,7 @@ class User(Base):
         cascade="all, delete-orphan",
     )
     orders: Mapped[list["Order"]] = relationship(back_populates="user")
+    checkout_confirmations: Mapped[list["CheckoutConfirmation"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )

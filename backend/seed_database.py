@@ -5,7 +5,7 @@ from pathlib import Path
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.database import Base, SessionLocal, engine
+from app.database import Base, SessionLocal, engine, ensure_sqlite_commerce_schema
 import app.models  # noqa: F401
 from app.models.dish import Dish
 from app.models.restaurant import Restaurant
@@ -20,6 +20,7 @@ def seed_database(dataset_dir: Path, reset: bool = False) -> tuple[int, int]:
     if not dataset_dir.exists():
         raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
 
+    ensure_sqlite_commerce_schema()
     Base.metadata.create_all(engine)
     restaurants = load_json(dataset_dir, "restaurants.json")
     dishes = load_json(dataset_dir, "dishes.json")

@@ -13,11 +13,22 @@ from app.config import get_settings
 from app.database import SessionLocal
 from app.schemas.commerce import (
     CartRead,
+    ConfirmationPreviewRead,
     DishListResponse,
+    OrderRead,
     RestaurantListResponse,
 )
+from app.models.user import User
 from app.services.cart_service import add_to_cart, view_cart
+from app.services.confirmation_service import (
+    consume_checkout_confirmation,
+    create_checkout_preview,
+)
 from app.services.errors import CommerceError
+from app.services.order_service import (
+    cancel_order,
+    get_order,
+)
 from app.services.restaurant_service import (
     list_dishes_page,
     search_restaurants,
@@ -27,6 +38,13 @@ from app.mcp_server.auth import JwtTokenVerifier, get_authenticated_user_id
 
 def _raise_tool_error(exc: CommerceError) -> None:
     raise ToolError(exc.detail) from exc
+
+
+def _load_active_user(db: Session, user_id: str) -> User:
+    user = db.get(User, user_id)
+    if user is None or not user.is_active:
+        raise ToolError("Authentication required")
+    return user
 
 
 def _forbid_extra_arguments(server: FastMCP, tool_name: str) -> None:
@@ -50,7 +68,7 @@ def create_mcp_server(
     server = FastMCP(
         "Twiggy Genie MCP",
         instructions=(
-            "Authenticated Twiggy food discovery and cart tools. "
+            "Authenticated Twiggy food discovery, cart, checkout, and order tools. "
             "Use the bearer token supplied by the MCP client."
         ),
         streamable_http_path="/",
@@ -186,11 +204,104 @@ def create_mcp_server(
         with session_factory() as db:
             return view_cart(db, user_id)
 
+    @server.tool(
+        name="preview_order",
+        description=(
+            "Calculate a checkout preview and create a secure, expiring "
+            "confirmation ID for the authenticated user's cart."
+        ),
+        structured_output=True,
+    )
+    def preview_order_tool(ctx: Context | None = None) -> ConfirmationPreviewRead:
+        user_id = get_authenticated_user_id()
+        try:
+            with session_factory() as db:
+                user = _load_active_user(db, user_id)
+                return create_checkout_preview(db, user=user)
+        except CommerceError as exc:
+            _raise_tool_error(exc)
+        raise AssertionError("unreachable")
+
+    @server.tool(
+        name="place_order",
+        description=(
+            "Place an order only when confirmed is true and the confirmation "
+            "ID is valid, unexpired, owned by the authenticated user, and "
+            "matches the current checkout."
+        ),
+        structured_output=True,
+    )
+    def place_order_tool(
+        confirmation_id: Annotated[
+            str,
+            Field(min_length=1, max_length=128),
+        ],
+        confirmed: bool,
+        ctx: Context | None = None,
+    ) -> OrderRead:
+        user_id = get_authenticated_user_id()
+        try:
+            with session_factory() as db:
+                _load_active_user(db, user_id)
+                return consume_checkout_confirmation(
+                    db,
+                    user_id=user_id,
+                    confirmation_id=confirmation_id,
+                    confirmed=confirmed,
+                )
+        except CommerceError as exc:
+            _raise_tool_error(exc)
+        raise AssertionError("unreachable")
+
+    @server.tool(
+        name="track_order",
+        description="Retrieve an authenticated user's order and current status.",
+        structured_output=True,
+    )
+    def track_order_tool(
+        order_id: Annotated[
+            str,
+            Field(min_length=1, max_length=36),
+        ],
+        ctx: Context | None = None,
+    ) -> OrderRead:
+        user_id = get_authenticated_user_id()
+        try:
+            with session_factory() as db:
+                return get_order(db, user_id=user_id, order_id=order_id)
+        except CommerceError as exc:
+            _raise_tool_error(exc)
+        raise AssertionError("unreachable")
+
+    @server.tool(
+        name="cancel_order",
+        description="Cancel an eligible authenticated user's order.",
+        structured_output=True,
+    )
+    def cancel_order_tool(
+        order_id: Annotated[
+            str,
+            Field(min_length=1, max_length=36),
+        ],
+        ctx: Context | None = None,
+    ) -> OrderRead:
+        user_id = get_authenticated_user_id()
+        try:
+            with session_factory() as db:
+                return cancel_order(db, user_id=user_id, order_id=order_id)
+        except CommerceError as exc:
+            _raise_tool_error(exc)
+        raise AssertionError("unreachable")
+
     for tool_name in (
         "search_restaurants",
         "get_menu",
         "add_to_cart",
         "view_cart",
+        "preview_order",
+        "place_order",
+        "track_order",
+        "cancel_order",
     ):
         _forbid_extra_arguments(server, tool_name)
 

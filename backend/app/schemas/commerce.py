@@ -106,6 +106,11 @@ class OrderPreviewRead(BaseModel):
     final_total: int
 
 
+class ConfirmationPreviewRead(OrderPreviewRead):
+    confirmation_id: str
+    expires_at: datetime
+
+
 class OrderStatus(str, Enum):
     PLACED = "PLACED"
     ACCEPTED = "ACCEPTED"

@@ -3,6 +3,7 @@ from app.models.dish import Dish
 from app.models.user import User
 from app.models.cart import Cart, CartItem
 from app.models.order import Order, OrderItem
+from app.models.confirmation import CheckoutConfirmation
 
 __all__ = [
     "Restaurant",
@@ -12,5 +13,6 @@ __all__ = [
     "CartItem",
     "Order",
     "OrderItem",
+    "CheckoutConfirmation",
 ]
 

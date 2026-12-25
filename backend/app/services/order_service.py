@@ -117,8 +117,11 @@ def preview_order(
     *,
     user: User,
     address: str | None,
+    for_update: bool = False,
 ) -> OrderPreviewRead:
-    cart, item_subtotal = _validate_cart(_load_cart(db, user.id, for_update=False))
+    cart, item_subtotal = _validate_cart(
+        _load_cart(db, user.id, for_update=for_update)
+    )
     if cart.restaurant is None:
         raise CommerceError(500, "Cart restaurant is missing")
 
@@ -147,6 +150,7 @@ def place_order(
     *,
     user: User,
     address: str | None,
+    commit: bool = True,
 ) -> OrderRead:
     cart, item_subtotal = _validate_cart(
         _load_cart(db, user.id, for_update=True)
@@ -160,6 +164,16 @@ def place_order(
         .with_for_update()
     ).all()
 
+    order_items = [
+        OrderItem(
+            dish_id=item.dish_id,
+            name=item.dish.name,
+            price=item.dish.price,
+            quantity=item.quantity,
+            subtotal=item.dish.price * item.quantity,
+        )
+        for item in cart.items
+    ]
     order = Order(
         id=str(uuid4()),
         user_id=user.id,
@@ -169,34 +183,21 @@ def place_order(
         delivery_fee=0,
         final_total=item_subtotal,
         delivery_address=_address_for(user, address),
+        restaurant=cart.restaurant,
+        items=order_items,
     )
     db.add(order)
     db.flush()
 
     for item in cart.items:
-        db.add(
-            OrderItem(
-                order_id=order.id,
-                dish_id=item.dish_id,
-                name=item.dish.name,
-                price=item.dish.price,
-                quantity=item.quantity,
-                subtotal=item.dish.price * item.quantity,
-            )
-        )
         db.delete(item)
     cart.restaurant_id = None
-    _commit(db)
 
-    created = db.scalar(
-        _order_query().where(
-            Order.id == order.id,
-            Order.user_id == user.id,
-        )
-    )
-    if created is None:
-        raise CommerceError(500, "Could not load placed order")
-    return _order_to_schema(created)
+    if commit:
+        _commit(db)
+    else:
+        db.flush()
+    return _order_to_schema(order)
 
 
 def list_orders(db: Session, *, user_id: str) -> OrderListResponse:

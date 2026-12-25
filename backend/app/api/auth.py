@@ -16,6 +16,7 @@ from app.schemas.user import (
     UserUpdate,
 )
 from app.services.auth_service import create_evaluation_user, register_user
+from app.services.confirmation_service import invalidate_user_confirmations
 
 
 router = APIRouter(prefix="/api", tags=["authentication"])
@@ -86,6 +87,8 @@ def update_profile(
 
     for field, value in fields.items():
         setattr(user, field, value)
+    if "address" in fields:
+        invalidate_user_confirmations(db, user.id)
     try:
         db.commit()
     except IntegrityError:

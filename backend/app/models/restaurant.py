@@ -25,3 +25,6 @@ class Restaurant(Base):
     )
     carts: Mapped[list["Cart"]] = relationship(back_populates="restaurant")
     orders: Mapped[list["Order"]] = relationship(back_populates="restaurant")
+    checkout_confirmations: Mapped[list["CheckoutConfirmation"]] = relationship(
+        back_populates="restaurant"
+    )
