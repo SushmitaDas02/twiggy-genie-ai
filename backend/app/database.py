@@ -1,6 +1,9 @@
 from collections.abc import Iterator
+from hashlib import sha256
+from pathlib import Path
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
@@ -11,13 +14,42 @@ class Base(DeclarativeBase):
 
 
 settings = get_settings()
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+
+
+def resolve_database_url(database_url: str | URL) -> URL:
+    url = make_url(database_url) if isinstance(database_url, str) else database_url
+    if url.get_backend_name() != "sqlite" or not url.database:
+        return url
+    database_path = Path(url.database)
+    if url.database == ":memory:" or database_path.is_absolute():
+        return url
+    return url.set(database=str((BACKEND_ROOT / database_path).resolve()))
+
+
+database_url = resolve_database_url(settings.database_url)
 connect_args = (
-    {"check_same_thread": False}
-    if settings.database_url.startswith("sqlite")
+    {"check_same_thread": False, "timeout": 30}
+    if database_url.get_backend_name() == "sqlite"
     else {}
 )
-engine = create_engine(settings.database_url, connect_args=connect_args)
+engine = create_engine(database_url, connect_args=connect_args)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+def database_target_id(url: URL = database_url) -> str:
+    if url.get_backend_name() == "sqlite":
+        target = url.database or ":memory:"
+    else:
+        target = "|".join(
+            (
+                url.drivername,
+                url.host or "",
+                str(url.port or ""),
+                url.database or "",
+            )
+        )
+    return sha256(target.encode("utf-8")).hexdigest()[:12]
 
 
 def _table_columns(connection, table_name: str) -> set[str]:
@@ -209,6 +241,269 @@ def ensure_pending_claim_schema(target_engine=engine) -> None:
             WHERE claim_id IS NULL
             """
         )
+
+
+def _sqlite_has_redundant_cart_unique_index(connection) -> bool:
+    for row in connection.exec_driver_sql(
+        'PRAGMA index_list("carts")'
+    ).fetchall():
+        if not row[2]:
+            continue
+        columns = tuple(
+            item[2]
+            for item in connection.exec_driver_sql(
+                f'PRAGMA index_info("{row[1]}")'
+            ).fetchall()
+        )
+        if columns == ("user_id", "restaurant_id"):
+            return True
+    return False
+
+
+def _remove_sqlite_cart_restaurant_constraint(target_engine) -> None:
+    with target_engine.connect() as connection:
+        columns = _table_columns(connection, "carts")
+        if not columns:
+            return
+        if not _sqlite_has_redundant_cart_unique_index(connection):
+            return
+        if columns != {"id", "user_id", "restaurant_id"}:
+            raise RuntimeError(
+                "Cannot safely remove the legacy cart constraint from a carts "
+                "table with an unexpected schema"
+            )
+        if _table_columns(connection, "carts_multi_restaurant"):
+            raise RuntimeError(
+                "Unexpected carts_multi_restaurant table blocks the cart migration"
+            )
+
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        connection.commit()
+        try:
+            with connection.begin():
+                connection.exec_driver_sql(
+                    """
+                    CREATE TABLE carts_multi_restaurant (
+                        id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+                        user_id VARCHAR(36) NOT NULL,
+                        restaurant_id VARCHAR(16),
+                        CONSTRAINT uq_carts_user_id UNIQUE (user_id),
+                        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+                        FOREIGN KEY(restaurant_id)
+                            REFERENCES restaurants(id) ON DELETE RESTRICT
+                    )
+                    """
+                )
+                connection.exec_driver_sql(
+                    """
+                    INSERT INTO carts_multi_restaurant (id, user_id, restaurant_id)
+                    SELECT id, user_id, restaurant_id FROM carts
+                    """
+                )
+                connection.exec_driver_sql("DROP TABLE carts")
+                connection.exec_driver_sql(
+                    "ALTER TABLE carts_multi_restaurant RENAME TO carts"
+                )
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_carts_user_id ON carts (user_id)"
+                )
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_carts_restaurant_id "
+                    "ON carts (restaurant_id)"
+                )
+        finally:
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            connection.commit()
+
+
+def ensure_multi_restaurant_schema(target_engine=engine) -> None:
+    """Add restaurant snapshots to order items and remove the obsolete cart constraint."""
+    dialect = target_engine.dialect.name
+    if dialect == "sqlite":
+        with target_engine.begin() as connection:
+            columns = _table_columns(connection, "order_items")
+            if columns:
+                if "restaurant_id" not in columns:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE order_items ADD COLUMN "
+                        "restaurant_id VARCHAR(16) "
+                        "REFERENCES restaurants(id) ON DELETE RESTRICT"
+                    )
+                if "restaurant_name" not in columns:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE order_items ADD COLUMN "
+                        "restaurant_name VARCHAR(255) NOT NULL DEFAULT ''"
+                    )
+                connection.exec_driver_sql(
+                    """
+                    UPDATE order_items
+                    SET restaurant_id = (
+                        SELECT orders.restaurant_id
+                        FROM orders
+                        WHERE orders.id = order_items.order_id
+                    )
+                    WHERE restaurant_id IS NULL
+                    """
+                )
+                connection.exec_driver_sql(
+                    """
+                    UPDATE order_items
+                    SET restaurant_name = (
+                        SELECT restaurants.name
+                        FROM orders
+                        JOIN restaurants ON restaurants.id = orders.restaurant_id
+                        WHERE orders.id = order_items.order_id
+                    )
+                    WHERE restaurant_name IS NULL OR restaurant_name = ''
+                    """
+                )
+                missing = connection.exec_driver_sql(
+                    """
+                    SELECT COUNT(*) FROM order_items
+                    WHERE restaurant_id IS NULL
+                       OR restaurant_name IS NULL
+                       OR restaurant_name = ''
+                    """
+                ).scalar_one()
+                if missing:
+                    raise RuntimeError(
+                        "Could not backfill restaurant snapshots for "
+                        f"{missing} order item(s)"
+                    )
+        _remove_sqlite_cart_restaurant_constraint(target_engine)
+        return
+
+    if dialect == "postgresql":
+        with target_engine.begin() as connection:
+            columns = {
+                column["name"]
+                for column in inspect(connection).get_columns("order_items")
+            }
+            if not columns:
+                return
+            connection.exec_driver_sql(
+                "ALTER TABLE order_items ADD COLUMN IF NOT EXISTS "
+                "restaurant_id VARCHAR(16)"
+            )
+            connection.exec_driver_sql(
+                "ALTER TABLE order_items ADD COLUMN IF NOT EXISTS "
+                "restaurant_name VARCHAR(255)"
+            )
+            connection.exec_driver_sql(
+                """
+                UPDATE order_items AS order_item
+                SET restaurant_id = orders.restaurant_id
+                FROM orders
+                WHERE order_item.order_id = orders.id
+                  AND order_item.restaurant_id IS NULL
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                UPDATE order_items AS order_item
+                SET restaurant_name = restaurants.name
+                FROM orders
+                JOIN restaurants ON restaurants.id = orders.restaurant_id
+                WHERE order_item.order_id = orders.id
+                  AND (
+                    order_item.restaurant_name IS NULL
+                    OR order_item.restaurant_name = ''
+                  )
+                """
+            )
+            missing = connection.exec_driver_sql(
+                """
+                SELECT COUNT(*) FROM order_items
+                WHERE restaurant_id IS NULL
+                   OR restaurant_name IS NULL
+                   OR restaurant_name = ''
+                """
+            ).scalar_one()
+            if missing:
+                raise RuntimeError(
+                    "Could not backfill restaurant snapshots for "
+                    f"{missing} order item(s)"
+                )
+            has_restaurant_foreign_key = connection.exec_driver_sql(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_constraint AS constraint_row
+                    JOIN pg_attribute AS attribute_row
+                      ON attribute_row.attrelid = constraint_row.conrelid
+                     AND attribute_row.attnum = ANY(constraint_row.conkey)
+                    WHERE constraint_row.conrelid = 'order_items'::regclass
+                      AND constraint_row.contype = 'f'
+                      AND attribute_row.attname = 'restaurant_id'
+                )
+                """
+            ).scalar_one()
+            if not has_restaurant_foreign_key:
+                connection.exec_driver_sql(
+                    "ALTER TABLE order_items "
+                    "ADD CONSTRAINT fk_order_items_restaurant "
+                    "FOREIGN KEY (restaurant_id) REFERENCES restaurants(id) "
+                    "ON DELETE RESTRICT"
+                )
+            connection.exec_driver_sql(
+                "ALTER TABLE order_items ALTER COLUMN restaurant_id SET NOT NULL"
+            )
+            connection.exec_driver_sql(
+                "ALTER TABLE order_items ALTER COLUMN restaurant_name SET NOT NULL"
+            )
+            connection.exec_driver_sql(
+                "ALTER TABLE carts DROP CONSTRAINT IF EXISTS "
+                "uq_carts_user_restaurant"
+            )
+        return
+
+    raise RuntimeError(
+        f"Multi-restaurant schema migration does not support {dialect}"
+    )
+
+
+def ensure_order_lifecycle_schema(target_engine=engine) -> None:
+    """Add nullable stage timestamps without changing historical order data."""
+    additions = {
+        "accepted_at": "DATETIME",
+        "preparing_at": "DATETIME",
+        "out_for_delivery_at": "DATETIME",
+        "delivered_at": "DATETIME",
+    }
+    dialect = target_engine.dialect.name
+    with target_engine.begin() as connection:
+        if dialect == "sqlite":
+            columns = _table_columns(connection, "orders")
+            for name, definition in additions.items():
+                if columns and name not in columns:
+                    connection.exec_driver_sql(
+                        f'ALTER TABLE "orders" ADD COLUMN "{name}" {definition}'
+                    )
+        elif dialect == "postgresql":
+            columns = {
+                column["name"]
+                for column in inspect(connection).get_columns("orders")
+            }
+            if not columns:
+                return
+            for name in additions:
+                connection.exec_driver_sql(
+                    "ALTER TABLE orders "
+                    f"ADD COLUMN IF NOT EXISTS {name} TIMESTAMP WITH TIME ZONE"
+                )
+        else:
+            raise RuntimeError(
+                f"Order lifecycle schema migration does not support {dialect}"
+            )
+
+
+def initialize_database(target_engine=engine) -> None:
+    ensure_sqlite_commerce_schema(target_engine)
+    ensure_agent_schema(target_engine)
+    Base.metadata.create_all(bind=target_engine)
+    ensure_pending_claim_schema(target_engine)
+    ensure_multi_restaurant_schema(target_engine)
+    ensure_order_lifecycle_schema(target_engine)
 
 
 def get_db() -> Iterator[Session]:

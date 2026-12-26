@@ -15,11 +15,12 @@ from app.schemas.commerce import (
     CartRead,
     ConfirmationPreviewRead,
     DishListResponse,
+    OrderListResponse,
     OrderRead,
     RestaurantListResponse,
 )
 from app.models.user import User
-from app.services.cart_service import add_to_cart, view_cart
+from app.services.cart_service import add_to_cart, remove_cart_item, view_cart
 from app.services.confirmation_service import (
     consume_checkout_confirmation,
     create_checkout_preview,
@@ -28,6 +29,7 @@ from app.services.errors import CommerceError
 from app.services.order_service import (
     cancel_order,
     get_order,
+    list_orders,
 )
 from app.services.restaurant_service import (
     list_dishes_page,
@@ -153,9 +155,10 @@ def create_mcp_server(
         page_size: Annotated[int, Field(ge=1, le=100)] = 25,
         ctx: Context | None = None,
     ) -> DishListResponse:
-        get_authenticated_user_id()
+        user_id = get_authenticated_user_id()
         try:
             with session_factory() as db:
+                user = _load_active_user(db, user_id)
                 return list_dishes_page(
                     db,
                     restaurant_id,
@@ -163,6 +166,7 @@ def create_mcp_server(
                     veg_type=veg_type,
                     page=page,
                     page_size=page_size,
+                    user=user,
                 )
         except CommerceError as exc:
             _raise_tool_error(exc)
@@ -170,7 +174,11 @@ def create_mcp_server(
 
     @server.tool(
         name="add_to_cart",
-        description="Add a dish to the authenticated user's single-restaurant cart.",
+        description=(
+            "Add a dish to the authenticated user's cart when it satisfies "
+            "their current diet, allergen, and availability restrictions. "
+            "If quantity is omitted, add exactly one; quantity must be 1 to 100."
+        ),
         structured_output=True,
     )
     def add_to_cart_tool(
@@ -178,7 +186,7 @@ def create_mcp_server(
             str,
             Field(min_length=1, max_length=16),
         ],
-        quantity: Annotated[int, Field(ge=1, le=100)],
+        quantity: Annotated[int, Field(ge=1, le=100)] = 1,
         ctx: Context | None = None,
     ) -> CartRead:
         user_id = get_authenticated_user_id()
@@ -195,14 +203,45 @@ def create_mcp_server(
         raise AssertionError("unreachable")
 
     @server.tool(
+        name="remove_from_cart",
+        description=(
+            "Remove one dish from the authenticated user's cart. Use the dish ID "
+            "from view_cart when the requested item is ambiguous."
+        ),
+        structured_output=True,
+    )
+    def remove_from_cart_tool(
+        dish_id: Annotated[
+            str,
+            Field(min_length=1, max_length=16),
+        ],
+        ctx: Context | None = None,
+    ) -> CartRead:
+        user_id = get_authenticated_user_id()
+        try:
+            with session_factory() as db:
+                return remove_cart_item(
+                    db,
+                    user_id=user_id,
+                    dish_id=dish_id,
+                )
+        except CommerceError as exc:
+            _raise_tool_error(exc)
+        raise AssertionError("unreachable")
+
+    @server.tool(
         name="view_cart",
         description="View the authenticated user's cart and backend-calculated subtotal.",
         structured_output=True,
     )
     def view_cart_tool(ctx: Context | None = None) -> CartRead:
         user_id = get_authenticated_user_id()
-        with session_factory() as db:
-            return view_cart(db, user_id)
+        try:
+            with session_factory() as db:
+                return view_cart(db, user_id)
+        except CommerceError as exc:
+            _raise_tool_error(exc)
+        raise AssertionError("unreachable")
 
     @server.tool(
         name="preview_order",
@@ -293,15 +332,31 @@ def create_mcp_server(
             _raise_tool_error(exc)
         raise AssertionError("unreachable")
 
+    @server.tool(
+        name="list_orders",
+        description=(
+            "List the authenticated user's orders, newest first. Use this for "
+            "order history or to find an order ID before tracking its details."
+        ),
+        structured_output=True,
+    )
+    def list_orders_tool(ctx: Context | None = None) -> OrderListResponse:
+        user_id = get_authenticated_user_id()
+        with session_factory() as db:
+            _load_active_user(db, user_id)
+            return list_orders(db, user_id=user_id)
+
     for tool_name in (
         "search_restaurants",
         "get_menu",
         "add_to_cart",
+        "remove_from_cart",
         "view_cart",
         "preview_order",
         "place_order",
         "track_order",
         "cancel_order",
+        "list_orders",
     ):
         _forbid_extra_arguments(server, tool_name)
 

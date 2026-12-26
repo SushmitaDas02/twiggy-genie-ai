@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -116,6 +117,7 @@ def create_user(
     *,
     email: str,
     active: bool = True,
+    diet: str = "veg",
 ) -> tuple[User, str]:
     with test_session.begin() as db:
         user = User(
@@ -125,7 +127,7 @@ def create_user(
             password_hash=hash_password("SecurePassword123"),
             address="123 MCP Street",
             city="Bengaluru",
-            diet="veg",
+            diet=diet,
             allergens=[],
             default_budget=500,
             is_active=active,
@@ -226,14 +228,124 @@ def test_mcp_initialization_and_exact_tool_discovery(mcp_context, endpoint):
         "search_restaurants",
         "get_menu",
         "add_to_cart",
+        "remove_from_cart",
         "view_cart",
         "preview_order",
         "place_order",
         "track_order",
         "cancel_order",
+        "list_orders",
     ]
     assert search.isError is False
     assert search.structuredContent["items"]
+
+
+def test_mcp_get_menu_filters_with_authenticated_diet_profile(mcp_context):
+    test_session, mount, test_app = mcp_context
+    _, token = create_user(test_session, email="filtered-menu@example.com")
+
+    async def operation(session: ClientSession):
+        visible = await session.call_tool(
+            "get_menu",
+            {"restaurant_id": "R001", "page_size": 100},
+        )
+        explicitly_nonveg = await session.call_tool(
+            "get_menu",
+            {
+                "restaurant_id": "R001",
+                "veg_type": "nonveg",
+                "page_size": 100,
+            },
+        )
+        return visible, explicitly_nonveg
+
+    visible, explicitly_nonveg = run_mcp(
+        mount,
+        test_app,
+        operation,
+        token=token,
+    )
+
+    assert visible.isError is False
+    assert visible.structuredContent["items"]
+    assert all(
+        item["veg_type"] == "veg"
+        for item in visible.structuredContent["items"]
+    )
+    assert explicitly_nonveg.isError is False
+    assert explicitly_nonveg.structuredContent["items"] == []
+    assert explicitly_nonveg.structuredContent["total"] == 0
+
+
+def test_mcp_remove_from_cart_removes_only_the_requested_item(mcp_context):
+    test_session, mount, test_app = mcp_context
+    _, token = create_user(test_session, email="remove-from-cart@example.com")
+
+    async def operation(session: ClientSession):
+        await session.call_tool(
+            "add_to_cart",
+            {"dish_id": "D0001", "quantity": 2},
+        )
+        await session.call_tool(
+            "add_to_cart",
+            {"dish_id": "D0005", "quantity": 1},
+        )
+        removed = await session.call_tool(
+            "remove_from_cart",
+            {"dish_id": "D0001"},
+        )
+        cart = await session.call_tool("view_cart", {})
+        return removed, cart
+
+    removed, cart = run_mcp(mount, test_app, operation, token=token)
+
+    assert removed.isError is False
+    assert [item["dish_id"] for item in cart.structuredContent["items"]] == [
+        "D0005"
+    ]
+
+
+def test_mcp_list_orders_is_scoped_to_authenticated_user(mcp_context):
+    test_session, mount, test_app = mcp_context
+    _, owner_token = create_user(test_session, email="orders-owner@example.com")
+    _, other_token = create_user(test_session, email="orders-other@example.com")
+
+    async def place_and_list(session: ClientSession):
+        await session.call_tool(
+            "add_to_cart",
+            {"dish_id": "D0001", "quantity": 1},
+        )
+        preview = await session.call_tool("preview_order", {})
+        placed = await session.call_tool(
+            "place_order",
+            {
+                "confirmation_id": preview.structuredContent["confirmation_id"],
+                "confirmed": True,
+            },
+        )
+        orders = await session.call_tool("list_orders", {})
+        return placed, orders
+
+    placed, owner_orders = run_mcp(
+        mount,
+        test_app,
+        place_and_list,
+        token=owner_token,
+    )
+
+    async def list_only(session: ClientSession):
+        return await session.call_tool("list_orders", {})
+
+    other_orders = run_mcp(mount, test_app, list_only, token=other_token)
+
+    assert placed.isError is False
+    assert owner_orders.isError is False
+    assert owner_orders.structuredContent["total"] == 1
+    assert owner_orders.structuredContent["items"][0]["id"] == (
+        placed.structuredContent["id"]
+    )
+    assert other_orders.isError is False
+    assert other_orders.structuredContent == {"items": [], "total": 0}
 
 
 @pytest.mark.parametrize("endpoint", ["http://127.0.0.1:8000/mcp", "http://127.0.0.1:8000/mcp/"])
@@ -366,6 +478,98 @@ def test_mcp_discovery_and_cart_tools(mcp_context):
     assert cart.structuredContent["subtotal"] == 686
 
 
+def test_mcp_add_to_cart_defaults_unspecified_quantity_to_one(mcp_context):
+    test_session, mount, test_app = mcp_context
+    _, token = create_user(test_session, email="default-quantity@example.com")
+
+    async def operation(session: ClientSession):
+        added = await session.call_tool(
+            "add_to_cart",
+            {"dish_id": "D0001"},
+        )
+        cart = await session.call_tool("view_cart", {})
+        return added, cart
+
+    added, cart = run_mcp(mount, test_app, operation, token=token)
+
+    assert added.isError is False
+    assert cart.structuredContent["items"][0]["quantity"] == 1
+    assert cart.structuredContent["subtotal"] == 343
+
+
+def test_mcp_add_to_cart_enforces_profile_diet_without_mutating_cart(mcp_context):
+    test_session, mount, test_app = mcp_context
+    _, token = create_user(test_session, email="veg-mcp-guardrail@example.com")
+
+    async def operation(session: ClientSession):
+        rejected = await session.call_tool(
+            "add_to_cart",
+            {"dish_id": "D0002", "quantity": 1},
+        )
+        cart = await session.call_tool("view_cart", {})
+        return rejected, cart
+
+    rejected, cart = run_mcp(mount, test_app, operation, token=token)
+    error_message = " ".join(
+        item.text
+        for item in rejected.content
+        if hasattr(item, "text") and item.text
+    )
+
+    assert rejected.isError is True
+    assert "profile diet preference is Vegetarian" in error_message
+    assert "Non-Vegetarian" in error_message
+    assert cart.structuredContent["items"] == []
+
+
+def test_mcp_rechecks_diet_after_a_valid_checkout_preview(mcp_context):
+    test_session, mount, test_app = mcp_context
+    user, token = create_user(test_session, email="changed-mcp-diet@example.com")
+    with test_session.begin() as db:
+        db_user = db.get(User, user.id)
+        assert db_user is not None
+        db_user.diet = "nonveg"
+
+    added, preview = preview_cart(
+        mount,
+        test_app,
+        token,
+        dish_id="D0002",
+    )
+    assert added.isError is False
+    assert preview.isError is False
+
+    with test_session.begin() as db:
+        db_user = db.get(User, user.id)
+        assert db_user is not None
+        db_user.diet = "veg"
+
+    async def operation(session: ClientSession):
+        rejected = await session.call_tool(
+            "place_order",
+            {
+                "confirmation_id": preview.structuredContent["confirmation_id"],
+                "confirmed": True,
+            },
+        )
+        cart = await session.call_tool("view_cart", {})
+        return rejected, cart
+
+    rejected, cart = run_mcp(mount, test_app, operation, token=token)
+    error_message = " ".join(
+        item.text
+        for item in rejected.content
+        if hasattr(item, "text") and item.text
+    )
+
+    assert rejected.isError is True
+    assert "profile diet preference is Vegetarian" in error_message
+    assert cart.structuredContent["items"][0]["dish_id"] == "D0002"
+    assert cart.structuredContent["items"][0]["dietary_allowed"] is False
+    with test_session() as db:
+        assert db.scalar(select(func.count()).select_from(Order)) == 0
+
+
 def test_mcp_preview_creates_confirmation_without_order_or_cart_clear(mcp_context):
     test_session, mount, test_app = mcp_context
     _, token = create_user(test_session, email="preview@example.com")
@@ -429,6 +633,12 @@ def test_mcp_successful_confirmed_order_placement(mcp_context):
 
     assert placed.isError is False
     assert placed.structuredContent["status"] == "PLACED"
+    assert placed.structuredContent["created_at"].endswith("Z")
+    assert placed.structuredContent["lifecycle"]["next_expected_stage"] == "ACCEPTED"
+    assert (
+        placed.structuredContent["lifecycle"]["stages"][0]["occurred_at"]
+        == placed.structuredContent["created_at"]
+    )
     assert placed.structuredContent["item_subtotal"] == 686
     assert placed.structuredContent["items"][0]["price"] == 343
 
@@ -437,6 +647,55 @@ def test_mcp_successful_confirmed_order_placement(mcp_context):
 
     cart = run_mcp(mount, test_app, view, token=token)
     assert cart.structuredContent["items"] == []
+
+
+def test_mcp_keeps_valid_legacy_single_restaurant_confirmation(mcp_context):
+    test_session, mount, test_app = mcp_context
+    _, token = create_user(test_session, email="legacy-confirmation@example.com")
+    _, preview = preview_cart(mount, test_app, token)
+    confirmation_id = preview.structuredContent["confirmation_id"]
+
+    with test_session.begin() as db:
+        confirmation = db.scalar(
+            select(CheckoutConfirmation).where(
+                CheckoutConfirmation.confirmation_hash
+                == hash_confirmation_id(confirmation_id)
+            )
+        )
+        assert confirmation is not None
+        legacy_snapshot = {
+            key: value
+            for key, value in confirmation.cart_snapshot.items()
+            if key != "restaurant_groups"
+        }
+        legacy_snapshot["items"] = [
+            {
+                key: value
+                for key, value in item.items()
+                if key not in {"restaurant_id", "restaurant_name"}
+            }
+            for item in legacy_snapshot["items"]
+        ]
+        confirmation.cart_snapshot = legacy_snapshot
+        confirmation.snapshot_hash = sha256(
+            json.dumps(
+                legacy_snapshot,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("utf-8")
+        ).hexdigest()
+
+    async def place(session: ClientSession):
+        return await session.call_tool(
+            "place_order",
+            {"confirmation_id": confirmation_id, "confirmed": True},
+        )
+
+    placed = run_mcp(mount, test_app, place, token=token)
+
+    assert placed.isError is False
+    assert placed.structuredContent["restaurant_groups"][0]["restaurant_id"] == "R001"
 
 
 def test_mcp_recovers_persisted_order_after_lost_placement_response(
@@ -1062,7 +1321,11 @@ def test_mcp_cart_ownership_isolation(mcp_context):
 def test_mcp_concurrent_users_have_isolated_auth_and_cart(mcp_context):
     test_session, mount, test_app = mcp_context
     _, first_token = create_user(test_session, email="concurrent-first@example.com")
-    _, second_token = create_user(test_session, email="concurrent-second@example.com")
+    _, second_token = create_user(
+        test_session,
+        email="concurrent-second@example.com",
+        diet="nonveg",
+    )
 
     async def concurrent_operations() -> tuple[Any, Any]:
         async with mount.lifespan():
@@ -1097,7 +1360,7 @@ def test_mcp_concurrent_users_have_isolated_auth_and_cart(mcp_context):
                                         ),
                                         second.call_tool(
                                             "add_to_cart",
-                                            {"dish_id": "D0026", "quantity": 2},
+                                            {"dish_id": "D0027", "quantity": 2},
                                         ),
                                     )
                                     first_cart, second_cart = await asyncio.gather(
@@ -1117,7 +1380,7 @@ def test_mcp_concurrent_users_have_isolated_auth_and_cart(mcp_context):
     assert second_added.isError is False
     assert first_cart.structuredContent["items"][0]["dish_id"] == "D0001"
     assert first_cart.structuredContent["items"][0]["quantity"] == 1
-    assert second_cart.structuredContent["items"][0]["dish_id"] == "D0026"
+    assert second_cart.structuredContent["items"][0]["dish_id"] == "D0027"
     assert second_cart.structuredContent["items"][0]["quantity"] == 2
 
 
@@ -1210,6 +1473,16 @@ def test_mcp_track_and_cancel_ownership_and_lifecycle(mcp_context):
     missing_track = track_with(owner_token, "missing-order")
     assert own_track.isError is False
     assert own_track.structuredContent["status"] == "PLACED"
+    assert own_track.structuredContent["created_at"].endswith("Z")
+    assert (
+        own_track.structuredContent["lifecycle"]["next_expected_stage"]
+        == "ACCEPTED"
+    )
+    assert (
+        own_track.structuredContent["lifecycle"]["stages"][0][
+            "occurred_at"
+        ].endswith("Z")
+    )
     assert own_track.structuredContent["items"][0]["dish_id"] == "D0001"
     assert other_track.isError is True
     assert missing_track.isError is True
@@ -1264,7 +1537,7 @@ def test_mcp_track_and_cancel_ownership_and_lifecycle(mcp_context):
     assert delivered_cancel.isError is True
 
 
-def test_mcp_invalid_dish_quantity_and_mixed_restaurant(mcp_context):
+def test_mcp_multi_restaurant_cart_combined_checkout_and_validation(mcp_context):
     test_session, mount, test_app = mcp_context
     _, token = create_user(test_session, email="errors@example.com")
 
@@ -1291,19 +1564,47 @@ def test_mcp_invalid_dish_quantity_and_mixed_restaurant(mcp_context):
         )
         mixed = await session.call_tool(
             "add_to_cart",
-            {"dish_id": "D0026", "quantity": 1},
+            {"dish_id": "D0027", "quantity": 1},
         )
-        return invalid_dish, invalid_quantity, unavailable_dish, unknown_argument, mixed
+        cart = await session.call_tool("view_cart", {})
+        preview = await session.call_tool("preview_order", {})
+        placed = await session.call_tool(
+            "place_order",
+            {
+                "confirmation_id": preview.structuredContent["confirmation_id"],
+                "confirmed": True,
+            },
+        )
+        return (
+            invalid_dish,
+            invalid_quantity,
+            unavailable_dish,
+            unknown_argument,
+            mixed,
+            cart,
+            preview,
+            placed,
+        )
 
-    invalid_dish, invalid_quantity, unavailable_dish, unknown_argument, mixed = run_mcp(
-        mount,
-        test_app,
-        operation,
-        token=token,
-    )
+    (
+        invalid_dish,
+        invalid_quantity,
+        unavailable_dish,
+        unknown_argument,
+        mixed,
+        cart,
+        preview,
+        placed,
+    ) = run_mcp(mount, test_app, operation, token=token)
 
     assert invalid_dish.isError is True
     assert invalid_quantity.isError is True
     assert unavailable_dish.isError is True
     assert unknown_argument.isError is True
-    assert mixed.isError is True
+    assert mixed.isError is False
+    assert len(cart.structuredContent["restaurant_groups"]) == 2
+    assert len(preview.structuredContent["restaurant_groups"]) == 2
+    assert placed.isError is False
+    assert len(placed.structuredContent["restaurant_groups"]) == 2
+    with test_session() as db:
+        assert db.scalar(select(func.count()).select_from(Order)) == 1

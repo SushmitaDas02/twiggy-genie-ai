@@ -88,9 +88,8 @@ def update_profile(
 
     for field, value in fields.items():
         setattr(user, field, value)
-    if "address" in fields:
-        invalidate_user_confirmations(db, user.id)
-        invalidate_agent_pending_checkouts(db, user_id=user.id)
+    invalidate_user_confirmations(db, user.id)
+    invalidate_agent_pending_checkouts(db, user_id=user.id)
     try:
         db.commit()
     except IntegrityError:

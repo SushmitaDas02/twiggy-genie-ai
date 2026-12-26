@@ -9,7 +9,14 @@ from app.schemas.commerce import (
     RestaurantListResponse,
     RestaurantRead,
 )
+from app.models.user import User
+from app.services.dietary_rules import dietary_restriction_message
 from app.services.errors import CommerceError
+
+
+def _contains_pattern(value: str) -> str:
+    escaped = value.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 def restaurant_to_schema(restaurant: Restaurant) -> RestaurantRead:
@@ -53,9 +60,10 @@ def search_restaurants(
         pattern = f"%{search.strip()}%"
         query = query.where(Restaurant.name.ilike(pattern))
         count_query = count_query.where(Restaurant.name.ilike(pattern))
-    if city:
-        query = query.where(Restaurant.city.ilike(city.strip()))
-        count_query = count_query.where(Restaurant.city.ilike(city.strip()))
+    if city and city.strip():
+        pattern = _contains_pattern(city)
+        query = query.where(Restaurant.city.ilike(pattern, escape="\\"))
+        count_query = count_query.where(Restaurant.city.ilike(pattern, escape="\\"))
     if cuisine:
         query = query.where(Restaurant.cuisine.ilike(cuisine.strip()))
         count_query = count_query.where(Restaurant.cuisine.ilike(cuisine.strip()))
@@ -135,6 +143,7 @@ def list_dishes_page(
     veg_type: str | None,
     page: int,
     page_size: int,
+    user: User | None = None,
 ) -> DishListResponse:
     restaurant = get_restaurant_model(db, restaurant_id)
     query = select(Dish).where(Dish.restaurant_id == restaurant_id)
@@ -149,12 +158,22 @@ def list_dishes_page(
         query = query.where(Dish.veg_type == veg_type)
         count_query = count_query.where(Dish.veg_type == veg_type)
 
-    total = db.scalar(count_query) or 0
-    dishes = db.scalars(
-        query.order_by(Dish.name, Dish.id)
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-    ).all()
+    offset = (page - 1) * page_size
+    if user is None:
+        total = db.scalar(count_query) or 0
+        dishes = db.scalars(
+            query.order_by(Dish.name, Dish.id)
+            .offset(offset)
+            .limit(page_size)
+        ).all()
+    else:
+        eligible_dishes = [
+            dish
+            for dish in db.scalars(query.order_by(Dish.name, Dish.id)).all()
+            if dietary_restriction_message(user, dish) is None
+        ]
+        total = len(eligible_dishes)
+        dishes = eligible_dishes[offset : offset + page_size]
     return DishListResponse(
         items=[
             dish_to_schema(dish, available=restaurant.is_open)

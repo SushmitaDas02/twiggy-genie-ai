@@ -14,7 +14,7 @@ from app.agent.gemini import GeminiProvider, extract_response_parts
 def test_real_gemini_optional():
     provider = GeminiProvider(
         api_key=os.environ["GEMINI_API_KEY"],
-        model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         timeout_seconds=30,
     )
 

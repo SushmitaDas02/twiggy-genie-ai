@@ -29,7 +29,10 @@ def read_cart(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> CartRead:
-    return view_cart(db, user.id)
+    try:
+        return view_cart(db, user.id)
+    except CommerceError as exc:
+        raise raise_commerce_error(exc) from None
 
 
 @router.post("/items", response_model=CartRead)

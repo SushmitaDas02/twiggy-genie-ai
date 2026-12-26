@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.models.confirmation import CheckoutConfirmation
+from app.models.order import Order
 from app.models.user import User
 from app.schemas.commerce import (
     ConfirmationPreviewRead,
@@ -19,6 +20,7 @@ from app.services.errors import CommerceError
 from app.services.order_service import place_order as place_order_service
 from app.services.order_service import get_order
 from app.services.order_service import preview_order
+from app.services.order_service import stamp_order_placement
 
 
 def hash_confirmation_id(confirmation_id: str) -> str:
@@ -33,6 +35,8 @@ def _snapshot_from_preview(preview: OrderPreviewRead) -> dict[str, object]:
         "items": [
             {
                 "dish_id": item.dish_id,
+                "restaurant_id": item.restaurant_id,
+                "restaurant_name": item.restaurant_name,
                 "name": item.name,
                 "price": item.price,
                 "quantity": item.quantity,
@@ -40,9 +44,106 @@ def _snapshot_from_preview(preview: OrderPreviewRead) -> dict[str, object]:
             }
             for item in preview.items
         ],
+        "restaurant_groups": [
+            {
+                "restaurant_id": group.restaurant_id,
+                "restaurant_name": group.restaurant_name,
+                "items": [
+                    {
+                        "dish_id": item.dish_id,
+                        "restaurant_id": item.restaurant_id,
+                        "restaurant_name": item.restaurant_name,
+                        "name": item.name,
+                        "price": item.price,
+                        "quantity": item.quantity,
+                        "subtotal": item.subtotal,
+                    }
+                    for item in group.items
+                ],
+                "subtotal": group.subtotal,
+            }
+            for group in preview.restaurant_groups
+        ],
         "item_subtotal": preview.item_subtotal,
         "delivery_fee": preview.delivery_fee,
         "final_total": preview.final_total,
+    }
+
+
+def _normalize_checkout_snapshot(
+    snapshot: dict[str, object],
+) -> dict[str, object] | None:
+    restaurant_id = snapshot.get("restaurant_id")
+    restaurant_name = snapshot.get("restaurant_name")
+    raw_items = snapshot.get("items")
+    if (
+        not isinstance(restaurant_id, str)
+        or not isinstance(restaurant_name, str)
+        or not isinstance(raw_items, list)
+    ):
+        return None
+
+    grouped: dict[tuple[str, str], list[dict[str, object]]] = {}
+    items: list[dict[str, object]] = []
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            return None
+        item_restaurant_id = raw_item.get("restaurant_id", restaurant_id)
+        item_restaurant_name = raw_item.get("restaurant_name", restaurant_name)
+        if not isinstance(item_restaurant_id, str) or not isinstance(
+            item_restaurant_name, str
+        ):
+            return None
+        item = {
+            "dish_id": raw_item.get("dish_id"),
+            "restaurant_id": item_restaurant_id,
+            "restaurant_name": item_restaurant_name,
+            "name": raw_item.get("name"),
+            "price": raw_item.get("price"),
+            "quantity": raw_item.get("quantity"),
+            "subtotal": raw_item.get("subtotal"),
+        }
+        if (
+            not isinstance(item["dish_id"], str)
+            or not isinstance(item["name"], str)
+            or not isinstance(item["price"], int)
+            or not isinstance(item["quantity"], int)
+            or not isinstance(item["subtotal"], int)
+        ):
+            return None
+        items.append(item)
+        grouped.setdefault(
+            (item_restaurant_id, item_restaurant_name),
+            [],
+        ).append(item)
+
+    items.sort(key=lambda item: (item["restaurant_id"], item["dish_id"]))
+    restaurant_groups = [
+        {
+            "restaurant_id": group_id,
+            "restaurant_name": group_name,
+            "items": sorted(
+                group_items,
+                key=lambda item: item["dish_id"],
+            ),
+            "subtotal": sum(item["subtotal"] for item in group_items),
+        }
+        for (group_id, group_name), group_items in sorted(grouped.items())
+    ]
+    if "restaurant_groups" in snapshot:
+        stored_groups = snapshot.get("restaurant_groups")
+        if stored_groups != restaurant_groups:
+            return None
+
+    return {
+        "restaurant_id": restaurant_id,
+        "restaurant_name": restaurant_name,
+        "delivery_address": snapshot.get("delivery_address"),
+        "items": items,
+        "restaurant_groups": restaurant_groups,
+        "item_subtotal": snapshot.get("item_subtotal"),
+        "delivery_fee": snapshot.get("delivery_fee"),
+        "final_total": snapshot.get("final_total"),
     }
 
 
@@ -197,9 +298,12 @@ def consume_checkout_confirmation(
             raise CommerceError(409, "Confirmation has expired")
 
         current_snapshot = _snapshot_from_preview(current_preview)
+        stored_snapshot = confirmation.cart_snapshot
         if (
-            confirmation.cart_snapshot != current_snapshot
-            or confirmation.snapshot_hash != _snapshot_hash(current_snapshot)
+            not isinstance(stored_snapshot, dict)
+            or confirmation.snapshot_hash != _snapshot_hash(stored_snapshot)
+            or stored_snapshot.get("restaurant_id") != confirmation.restaurant_id
+            or _normalize_checkout_snapshot(stored_snapshot) != current_snapshot
         ):
             raise CommerceError(
                 409,
@@ -250,8 +354,12 @@ def consume_checkout_confirmation(
                 "Confirmation has already been consumed",
             )
 
+        order_record = db.get(Order, order.id)
+        if order_record is None:
+            raise CommerceError(500, "Could not load placed order")
+        stamp_order_placement(order_record)
         db.commit()
-        return order
+        return get_order(db, user_id=user_id, order_id=order.id)
     except CommerceError:
         db.rollback()
         raise

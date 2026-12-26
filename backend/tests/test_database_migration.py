@@ -4,6 +4,8 @@ from sqlalchemy.orm import sessionmaker
 from app.database import (
     Base,
     ensure_agent_schema,
+    ensure_multi_restaurant_schema,
+    ensure_order_lifecycle_schema,
     ensure_pending_claim_schema,
     ensure_sqlite_commerce_schema,
 )
@@ -182,6 +184,62 @@ def test_repeated_startup_is_idempotent(tmp_path):
     assert "confirmation_hash" in confirmation_columns
 
 
+def test_order_lifecycle_migration_adds_nullable_fields_without_rewriting_history(
+    tmp_path,
+):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'order-lifecycle.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE orders (
+                id VARCHAR(36) PRIMARY KEY,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            INSERT INTO orders (id, created_at, updated_at)
+            VALUES ('legacy-order', '2024-01-02 03:04:05', '2024-01-03 04:05:06')
+            """
+        )
+
+    ensure_order_lifecycle_schema(engine)
+    ensure_order_lifecycle_schema(engine)
+    with engine.connect() as connection:
+        columns = {
+            row[1]
+            for row in connection.exec_driver_sql(
+                'PRAGMA table_info("orders")'
+            ).fetchall()
+        }
+        timestamps = connection.exec_driver_sql(
+            "SELECT created_at, updated_at, accepted_at, preparing_at, "
+            "out_for_delivery_at, delivered_at FROM orders "
+            "WHERE id='legacy-order'"
+        ).one()
+
+    assert {
+        "accepted_at",
+        "preparing_at",
+        "out_for_delivery_at",
+        "delivered_at",
+    }.issubset(columns)
+    assert timestamps == (
+        "2024-01-02 03:04:05",
+        "2024-01-03 04:05:06",
+        None,
+        None,
+        None,
+        None,
+    )
+    engine.dispose()
+
+
 def test_non_empty_legacy_commerce_schema_is_not_dropped(tmp_path):
     engine = create_engine(
         f"sqlite:///{tmp_path / 'legacy-data.db'}",
@@ -217,7 +275,6 @@ def test_non_empty_legacy_commerce_schema_is_not_dropped(tmp_path):
         assert "non-empty legacy commerce" in str(exc)
     else:
         raise AssertionError("Non-empty legacy schema should not be migrated")
-
     with engine.connect() as connection:
         assert connection.exec_driver_sql(
             "SELECT id FROM carts WHERE id='old-cart'"
@@ -225,6 +282,120 @@ def test_non_empty_legacy_commerce_schema_is_not_dropped(tmp_path):
         assert connection.exec_driver_sql(
             "SELECT id FROM orders WHERE id='old-order'"
         ).scalar_one() == "old-order"
+
+
+def test_multi_restaurant_migration_preserves_carts_and_backfills_orders(tmp_path):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'multi-restaurant.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE users (id VARCHAR(36) PRIMARY KEY)"
+        )
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE restaurants (
+                id VARCHAR(16) PRIMARY KEY,
+                name VARCHAR(255) NOT NULL
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE carts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id VARCHAR(36) NOT NULL UNIQUE,
+                restaurant_id VARCHAR(16),
+                UNIQUE (user_id, restaurant_id)
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE cart_items (
+                id INTEGER PRIMARY KEY,
+                cart_id INTEGER NOT NULL REFERENCES carts(id),
+                dish_id VARCHAR(16) NOT NULL,
+                quantity INTEGER NOT NULL
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE orders (
+                id VARCHAR(36) PRIMARY KEY,
+                restaurant_id VARCHAR(16) NOT NULL
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE order_items (
+                id INTEGER PRIMARY KEY,
+                order_id VARCHAR(36) NOT NULL,
+                dish_id VARCHAR(16),
+                name VARCHAR(255) NOT NULL,
+                price INTEGER NOT NULL,
+                quantity INTEGER NOT NULL,
+                subtotal INTEGER NOT NULL
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO users (id) VALUES ('user-1')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO restaurants (id, name) VALUES "
+            "('R001', 'Mango Leaf'), ('R002', 'Chettinad Kitchen')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO carts (id, user_id, restaurant_id) "
+            "VALUES (7, 'user-1', 'R001')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO cart_items (id, cart_id, dish_id, quantity) "
+            "VALUES (11, 7, 'D0001', 1), (12, 7, 'D0026', 2)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO orders (id, restaurant_id) VALUES ('order-1', 'R001')"
+        )
+        connection.exec_driver_sql(
+            """
+            INSERT INTO order_items
+                (id, order_id, dish_id, name, price, quantity, subtotal)
+            VALUES (21, 'order-1', 'D0001', 'Dosa', 343, 1, 343)
+            """
+        )
+
+    ensure_multi_restaurant_schema(engine)
+    ensure_multi_restaurant_schema(engine)
+
+    with engine.connect() as connection:
+        cart_items = connection.exec_driver_sql(
+            "SELECT dish_id, quantity FROM cart_items ORDER BY id"
+        ).fetchall()
+        order_item = connection.exec_driver_sql(
+            "SELECT restaurant_id, restaurant_name FROM order_items WHERE id = 21"
+        ).one()
+        unique_indexes = []
+        for index in connection.exec_driver_sql(
+            'PRAGMA index_list("carts")'
+        ).fetchall():
+            if index[2]:
+                unique_indexes.append(
+                    tuple(
+                        row[2]
+                        for row in connection.exec_driver_sql(
+                            f'PRAGMA index_info("{index[1]}")'
+                        ).fetchall()
+                    )
+                )
+
+    assert cart_items == [("D0001", 1), ("D0026", 2)]
+    assert order_item == ("R001", "Mango Leaf")
+    assert ("user_id", "restaurant_id") not in unique_indexes
+    assert ("user_id",) in unique_indexes
 
 
 def test_migration_failure_rolls_back_midway(tmp_path):

@@ -1,7 +1,14 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
+
+
+def _utc_isoformat(value: datetime) -> str:
+    # SQLite strips tzinfo here; application-generated values are stored in UTC.
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 class RestaurantRead(BaseModel):
@@ -62,17 +69,29 @@ class CartItemUpdate(BaseModel):
 
 class CartItemRead(BaseModel):
     dish_id: str
+    restaurant_id: str
+    restaurant_name: str
     name: str
     quantity: int
     unit_price: int
     subtotal: int
     available: bool
+    dietary_allowed: bool = True
+    dietary_issue: str | None = None
+
+
+class CartRestaurantGroup(BaseModel):
+    restaurant_id: str
+    restaurant_name: str
+    items: list[CartItemRead]
+    subtotal: int
 
 
 class CartRead(BaseModel):
     restaurant_id: str | None
     restaurant_name: str | None
     items: list[CartItemRead]
+    restaurant_groups: list[CartRestaurantGroup] = Field(default_factory=list)
     subtotal: int
 
 
@@ -90,9 +109,18 @@ class PlaceOrderRequest(BaseModel):
 
 class OrderPreviewItem(BaseModel):
     dish_id: str
+    restaurant_id: str
+    restaurant_name: str
     name: str
     price: int
     quantity: int
+    subtotal: int
+
+
+class OrderPreviewRestaurantGroup(BaseModel):
+    restaurant_id: str
+    restaurant_name: str
+    items: list[OrderPreviewItem]
     subtotal: int
 
 
@@ -101,6 +129,7 @@ class OrderPreviewRead(BaseModel):
     restaurant_name: str
     delivery_address: str
     items: list[OrderPreviewItem]
+    restaurant_groups: list[OrderPreviewRestaurantGroup] = Field(default_factory=list)
     item_subtotal: int
     delivery_fee: int
     final_total: int
@@ -120,11 +149,43 @@ class OrderStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+class OrderLifecycleStageRead(BaseModel):
+    status: OrderStatus
+    title: str
+    description: str
+    occurred_at: datetime | None
+    is_completed: bool
+    is_current: bool
+
+    @field_serializer("occurred_at", when_used="json")
+    def serialize_occurred_at(self, value: datetime | None) -> str | None:
+        return _utc_isoformat(value) if value is not None else None
+
+
+class OrderLifecycleRead(BaseModel):
+    current_status_description: str
+    stages: list[OrderLifecycleStageRead]
+    completed_stages: list[OrderLifecycleStageRead]
+    next_expected_stage: OrderStatus | None
+    is_delivered: bool
+    is_cancelled: bool
+
+
 class OrderItemRead(BaseModel):
     dish_id: str | None
+    restaurant_id: str
+    restaurant_name: str
     name: str
     price: int
     quantity: int
+    subtotal: int
+
+
+class OrderRestaurantGroupRead(BaseModel):
+    restaurant_id: str
+    restaurant_name: str
+    status: OrderStatus
+    items: list[OrderItemRead]
     subtotal: int
 
 
@@ -134,6 +195,7 @@ class OrderRead(BaseModel):
     restaurant_id: str
     restaurant_name: str
     status: OrderStatus
+    lifecycle: OrderLifecycleRead
     item_subtotal: int
     delivery_fee: int
     final_total: int
@@ -141,6 +203,11 @@ class OrderRead(BaseModel):
     created_at: datetime
     updated_at: datetime
     items: list[OrderItemRead]
+    restaurant_groups: list[OrderRestaurantGroupRead] = Field(default_factory=list)
+
+    @field_serializer("created_at", "updated_at", when_used="json")
+    def serialize_timestamps(self, value: datetime) -> str:
+        return _utc_isoformat(value)
 
 
 class OrderListResponse(BaseModel):
@@ -152,3 +219,8 @@ class OrderStatusRead(BaseModel):
     order_id: str
     status: OrderStatus
     updated_at: datetime
+    lifecycle: OrderLifecycleRead
+
+    @field_serializer("updated_at", when_used="json")
+    def serialize_updated_at(self, value: datetime) -> str:
+        return _utc_isoformat(value)

@@ -28,6 +28,7 @@ from app.agent.gemini import GeminiProvider, extract_response_parts
 from app.agent.mcp_client import MCPClient
 from app.agent.pending import PendingCheckoutStore, sanitize_preview
 from app.agent.prompts import SYSTEM_INSTRUCTION
+from app.services.dietary_rules import is_safe_dietary_rejection
 from app.models.user import User
 from app.schemas.chat import ChatResponse, ToolTrace
 from app.services.confirmation_service import hash_confirmation_id
@@ -368,6 +369,7 @@ class AgentService:
         )
         contents = _history_contents(history)
         tool_failed = False
+        dietary_rejection_message: str | None = None
         view_cart_called = False
         tool_call_count = 0
         tool_limit_reached = False
@@ -473,7 +475,7 @@ class AgentService:
                             )
                             result = sanitize_preview(result)
                             tool_outputs["order"] = result
-                        elif name == "add_to_cart":
+                        elif name in {"add_to_cart", "remove_from_cart"}:
                             self._pending_store.invalidate_for_conversation(
                                 db,
                                 user_id=user.id,
@@ -490,7 +492,13 @@ class AgentService:
                             "output": result,
                         }
                     except AgentError as exc:
-                        tool_failed = True
+                        if (
+                            isinstance(exc, MCPToolError)
+                            and is_safe_dietary_rejection(str(exc))
+                        ):
+                            dietary_rejection_message = str(exc)
+                        else:
+                            tool_failed = True
                         function_response = {
                             "error": redact_secrets(str(exc)),
                         }
@@ -528,7 +536,17 @@ class AgentService:
             )
             tool_failed = True
 
-        if tool_failed and not tool_limit_reached:
+        if dietary_rejection_message is not None and not tool_limit_reached:
+            alternative = (
+                "a vegetarian alternative"
+                if user.diet == "veg"
+                else "an alternative that fits your profile"
+            )
+            assistant_text = (
+                f"{dietary_rejection_message} I did not add it. "
+                f"I can search for {alternative}."
+            )
+        elif tool_failed and not tool_limit_reached:
             assistant_text = (
                 "I couldn't complete that action because an MCP tool failed. "
                 "No order was placed or cancelled."

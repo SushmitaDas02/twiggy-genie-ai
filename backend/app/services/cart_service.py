@@ -1,12 +1,24 @@
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models.cart import Cart, CartItem
 from app.models.dish import Dish
-from app.schemas.commerce import CartItemRead, CartRead, ClearCartResponse
+from app.models.user import User
+from app.schemas.commerce import (
+    CartItemRead,
+    CartRead,
+    CartRestaurantGroup,
+    ClearCartResponse,
+)
 from app.services.checkout_invalidation import invalidate_agent_pending_checkouts
 from app.services.confirmation_service import invalidate_user_confirmations
+from app.services.dietary_rules import (
+    dietary_restriction_message,
+    load_current_dietary_profile,
+    validate_cart_items_for_user,
+    validate_dish_for_user,
+)
 from app.services.errors import CommerceError
 
 
@@ -17,22 +29,57 @@ def _cart_query():
     )
 
 
-def _cart_to_schema(cart: Cart) -> CartRead:
-    items = [
-        CartItemRead(
+def _cart_to_schema(cart: Cart, user: User) -> CartRead:
+    grouped_items: dict[str, list[CartItemRead]] = {}
+    restaurant_names: dict[str, str] = {}
+    for item in sorted(
+        cart.items,
+        key=lambda item: (item.dish.restaurant_id, item.dish_id),
+    ):
+        restaurant = item.dish.restaurant
+        dietary_issue = dietary_restriction_message(user, item.dish)
+        cart_item = CartItemRead(
             dish_id=item.dish_id,
+            restaurant_id=restaurant.id,
+            restaurant_name=restaurant.name,
             name=item.dish.name,
             quantity=item.quantity,
             unit_price=item.dish.price,
             subtotal=item.dish.price * item.quantity,
-            available=item.dish.restaurant.is_open,
+            available=restaurant.is_open,
+            dietary_allowed=dietary_issue is None,
+            dietary_issue=dietary_issue,
         )
-        for item in sorted(cart.items, key=lambda item: item.dish_id)
+        grouped_items.setdefault(restaurant.id, []).append(cart_item)
+        restaurant_names[restaurant.id] = restaurant.name
+
+    restaurant_groups = [
+        CartRestaurantGroup(
+            restaurant_id=restaurant_id,
+            restaurant_name=restaurant_names[restaurant_id],
+            items=items,
+            subtotal=sum(item.subtotal for item in items),
+        )
+        for restaurant_id, items in sorted(grouped_items.items())
+    ]
+    primary_group = next(
+        (
+            group
+            for group in restaurant_groups
+            if group.restaurant_id == cart.restaurant_id
+        ),
+        restaurant_groups[0] if restaurant_groups else None,
+    )
+    items = [
+        item
+        for group in restaurant_groups
+        for item in group.items
     ]
     return CartRead(
-        restaurant_id=cart.restaurant_id,
-        restaurant_name=cart.restaurant.name if cart.restaurant else None,
+        restaurant_id=primary_group.restaurant_id if primary_group else None,
+        restaurant_name=primary_group.restaurant_name if primary_group else None,
         items=items,
+        restaurant_groups=restaurant_groups,
         subtotal=sum(item.subtotal for item in items),
     )
 
@@ -71,6 +118,7 @@ def _load_dish(db: Session, dish_id: str) -> Dish:
 
 
 def view_cart(db: Session, user_id: str) -> CartRead:
+    user = load_current_dietary_profile(db, user_id)
     cart = _load_cart(db, user_id)
     if cart is None:
         return CartRead(
@@ -79,7 +127,7 @@ def view_cart(db: Session, user_id: str) -> CartRead:
             items=[],
             subtotal=0,
         )
-    return _cart_to_schema(cart)
+    return _cart_to_schema(cart, user)
 
 
 def add_to_cart(
@@ -89,8 +137,17 @@ def add_to_cart(
     dish_id: str,
     quantity: int,
 ) -> CartRead:
+    user = load_current_dietary_profile(db, user_id)
     dish = _load_dish(db, dish_id)
+    validate_dish_for_user(user, dish)
     cart = _lock_cart(db, user_id)
+    if cart is not None:
+        existing_items = db.scalars(
+            select(CartItem)
+            .options(joinedload(CartItem.dish))
+            .where(CartItem.cart_id == cart.id)
+        ).all()
+        validate_cart_items_for_user(user, existing_items)
     if cart is None:
         cart = Cart(user_id=user_id, restaurant_id=dish.restaurant_id)
         db.add(cart)
@@ -103,12 +160,6 @@ def add_to_cart(
                 raise CommerceError(500, "Could not create cart") from exc
     elif cart.restaurant_id is None:
         cart.restaurant_id = dish.restaurant_id
-    elif cart.restaurant_id != dish.restaurant_id:
-        raise CommerceError(
-            409,
-            "Cart contains dishes from another restaurant; clear it first",
-        )
-
     item = db.scalar(
         select(CartItem).where(
             CartItem.cart_id == cart.id,
@@ -126,7 +177,7 @@ def add_to_cart(
     updated = _load_cart(db, user_id)
     if updated is None:
         raise CommerceError(500, "Could not load updated cart")
-    return _cart_to_schema(updated)
+    return _cart_to_schema(updated, user)
 
 
 def update_cart_item(
@@ -151,6 +202,13 @@ def update_cart_item(
     if not item.dish.restaurant.is_open:
         raise CommerceError(409, "Dish is unavailable")
 
+    user = load_current_dietary_profile(db, user_id)
+    cart_items = db.scalars(
+        select(CartItem)
+        .options(joinedload(CartItem.dish))
+        .where(CartItem.cart_id == cart.id)
+    ).all()
+    validate_cart_items_for_user(user, cart_items)
     item.quantity = quantity
     invalidate_user_confirmations(db, user_id)
     invalidate_agent_pending_checkouts(db, user_id=user_id)
@@ -158,7 +216,7 @@ def update_cart_item(
     updated = _load_cart(db, user_id)
     if updated is None:
         raise CommerceError(500, "Could not load updated cart")
-    return _cart_to_schema(updated)
+    return _cart_to_schema(updated, user)
 
 
 def remove_cart_item(
@@ -167,6 +225,7 @@ def remove_cart_item(
     user_id: str,
     dish_id: str,
 ) -> CartRead:
+    user = load_current_dietary_profile(db, user_id)
     cart = _lock_cart(db, user_id)
     if cart is None:
         raise CommerceError(404, "Cart item not found")
@@ -182,13 +241,19 @@ def remove_cart_item(
     cart_id = item.cart_id
     db.delete(item)
     db.flush()
-    remaining = db.scalar(
-        select(func.count()).select_from(CartItem).where(CartItem.cart_id == cart_id)
-    )
-    if remaining == 0:
-        cart = db.get(Cart, cart_id)
-        if cart is not None:
+    remaining_restaurants = db.scalars(
+        select(Dish.restaurant_id)
+        .join(CartItem, CartItem.dish_id == Dish.id)
+        .where(CartItem.cart_id == cart_id)
+        .distinct()
+        .order_by(Dish.restaurant_id)
+    ).all()
+    cart = db.get(Cart, cart_id)
+    if cart is not None:
+        if not remaining_restaurants:
             cart.restaurant_id = None
+        elif cart.restaurant_id not in remaining_restaurants:
+            cart.restaurant_id = remaining_restaurants[0]
     invalidate_user_confirmations(db, user_id)
     invalidate_agent_pending_checkouts(db, user_id=user_id)
     _commit(db)
@@ -196,7 +261,7 @@ def remove_cart_item(
     updated = _load_cart(db, user_id)
     if updated is None:
         raise CommerceError(500, "Could not load updated cart")
-    return _cart_to_schema(updated)
+    return _cart_to_schema(updated, user)
 
 
 def clear_cart(db: Session, *, user_id: str) -> ClearCartResponse:

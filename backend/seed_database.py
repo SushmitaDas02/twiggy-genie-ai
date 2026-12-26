@@ -10,6 +10,7 @@ from app.database import (
     SessionLocal,
     engine,
     ensure_agent_schema,
+    ensure_multi_restaurant_schema,
     ensure_sqlite_commerce_schema,
 )
 import app.models  # noqa: F401
@@ -29,6 +30,7 @@ def seed_database(dataset_dir: Path, reset: bool = False) -> tuple[int, int]:
     ensure_sqlite_commerce_schema()
     ensure_agent_schema()
     Base.metadata.create_all(engine)
+    ensure_multi_restaurant_schema(engine)
     restaurants = load_json(dataset_dir, "restaurants.json")
     dishes = load_json(dataset_dir, "dishes.json")
 

@@ -104,9 +104,15 @@ class FakeGemini:
 
 
 class FakeMCP:
-    def __init__(self, *, fail_tool=None):
+    def __init__(
+        self,
+        *,
+        fail_tool=None,
+        failure_message="Simulated MCP failure",
+    ):
         self.calls = []
         self.fail_tool = fail_tool
+        self.failure_message = failure_message
         self.cart = {
             "restaurant_id": None,
             "restaurant_name": None,
@@ -123,11 +129,13 @@ class FakeMCP:
                 "search_restaurants",
                 "get_menu",
                 "add_to_cart",
+                "remove_from_cart",
                 "view_cart",
                 "preview_order",
                 "place_order",
                 "track_order",
                 "cancel_order",
+                "list_orders",
             )
         ]
 
@@ -145,7 +153,7 @@ class FakeMCP:
         if name == self.fail_tool:
             from app.agent.errors import MCPToolError
 
-            raise MCPToolError("Simulated MCP failure")
+            raise MCPToolError(self.failure_message)
         if name == "preview_order":
             return {
                 "restaurant_id": "R001",
@@ -195,6 +203,17 @@ class FakeMCP:
                 "restaurant_name": "Chaat Hub 1",
                 "items": [],
             }
+        if name == "list_orders":
+            return {
+                "items": [
+                    {
+                        "id": "order-1",
+                        "status": "PLACED",
+                        "items": [],
+                    }
+                ],
+                "total": 1,
+            }
         if name == "view_cart":
             return self.cart
         if name == "add_to_cart":
@@ -212,6 +231,13 @@ class FakeMCP:
                     }
                 ],
                 "subtotal": 343,
+            }
+            return self.cart
+        if name == "remove_from_cart":
+            self.cart = {
+                **self.cart,
+                "items": [],
+                "subtotal": 0,
             }
             return self.cart
         return {"items": [], "total": 0}
@@ -263,9 +289,13 @@ def create_agent(
     responses,
     *,
     fail_tool=None,
+    failure_message="Simulated MCP failure",
 ):
     gemini = FakeGemini(responses)
-    mcp = FakeMCP(fail_tool=fail_tool)
+    mcp = FakeMCP(
+        fail_tool=fail_tool,
+        failure_message=failure_message,
+    )
     factory = FakeMCPFactory(mcp)
     encryption = PendingCheckoutEncryption(Fernet.generate_key().decode("ascii"))
     service = AgentService(
@@ -515,6 +545,44 @@ def test_agent_sequential_mcp_tool_calls(db_session):
     assert len(gemini.contents) == 3
 
 
+def test_genie_explains_backend_dietary_rejection_without_claiming_success(
+    db_session,
+):
+    rejection = (
+        "This dish cannot be added because your profile diet preference is "
+        "Vegetarian. This dish is classified as Non-Vegetarian. Update your "
+        "diet preference in Profile if you want to order it."
+    )
+    service, gemini, mcp, _ = create_agent(
+        [
+            function_response(
+                [("add_to_cart", {"dish_id": "D0002", "quantity": 1})]
+            ),
+            text_response("The dish was added to your cart."),
+        ],
+        fail_tool="add_to_cart",
+        failure_message=rejection,
+    )
+    user = create_user(db_session)
+
+    response = asyncio.run(
+        service.chat(
+            db_session,
+            user=user,
+            bearer_token="test-bearer",
+            conversation_id=None,
+            message="Add chicken biryani to my cart.",
+        )
+    )
+
+    assert rejection in response.response
+    assert "I did not add it" in response.response
+    assert "vegetarian alternative" in response.response
+    assert "was added to your cart" not in response.response
+    assert mcp.cart["items"] == []
+    assert response.tool_traces[0].status == "tool_error"
+
+
 def test_agent_multi_turn_context(db_session):
     service, gemini, _, _ = create_agent(
         [text_response("First response"), text_response("Second response")]
@@ -547,7 +615,7 @@ def test_agent_multi_turn_context(db_session):
     assert [part.text for part in second_contents[2].parts] == ["Second message"]
 
 
-def test_agent_all_eight_tools_are_invokable(db_session):
+def test_agent_all_ten_tools_are_invokable(db_session):
     service, _, mcp, _ = create_agent(
         [
             function_response(
@@ -562,6 +630,8 @@ def test_agent_all_eight_tools_are_invokable(db_session):
             text_response("Preview shown."),
             function_response(
                 [
+                    ("remove_from_cart", {"dish_id": "D0001"}),
+                    ("list_orders", {}),
                     ("track_order", {"order_id": "order-1"}),
                     ("cancel_order", {"order_id": "order-1"}),
                 ]
@@ -604,11 +674,13 @@ def test_agent_all_eight_tools_are_invokable(db_session):
         "search_restaurants",
         "get_menu",
         "add_to_cart",
+        "remove_from_cart",
         "view_cart",
         "preview_order",
         "place_order",
         "track_order",
         "cancel_order",
+        "list_orders",
     }
     assert placed.order["status"] == "PLACED"
     assert final.response == "Order tracked and cancelled."
@@ -1099,6 +1171,102 @@ def test_pending_cart_snapshot_revalidation(db_session):
     assert not store.matches_current_cart(
         pending=pending,
         cart=current_cart,
+        current_address=user.address,
+    )
+
+
+def test_pending_multi_restaurant_snapshot_checks_each_item_owner(db_session):
+    encryption = PendingCheckoutEncryption(Fernet.generate_key().decode("ascii"))
+    store = PendingCheckoutStore(encryption)
+    user = create_user(db_session)
+    conversation = Conversation(id=str(uuid4()), user_id=user.id)
+    db_session.add(conversation)
+    db_session.commit()
+    preview = {
+        "restaurant_id": "R001",
+        "restaurant_name": "Mango Leaf",
+        "delivery_address": user.address,
+        "items": [
+            {
+                "dish_id": "D0001",
+                "restaurant_id": "R001",
+                "restaurant_name": "Mango Leaf",
+                "price": 10,
+                "quantity": 1,
+                "subtotal": 10,
+            },
+            {
+                "dish_id": "D0027",
+                "restaurant_id": "R002",
+                "restaurant_name": "Chettinad Kitchen",
+                "price": 20,
+                "quantity": 1,
+                "subtotal": 20,
+            },
+        ],
+        "restaurant_groups": [
+            {
+                "restaurant_id": "R001",
+                "restaurant_name": "Mango Leaf",
+                "subtotal": 10,
+            },
+            {
+                "restaurant_id": "R002",
+                "restaurant_name": "Chettinad Kitchen",
+                "subtotal": 20,
+            },
+        ],
+        "item_subtotal": 30,
+        "delivery_fee": 0,
+        "final_total": 30,
+    }
+    pending = store.create(
+        db_session,
+        user_id=user.id,
+        conversation_id=conversation.id,
+        confirmation_id="raw-multi-confirmation",
+        preview=preview,
+        expires_at=datetime.now(UTC) + timedelta(minutes=10),
+    )
+    cart = {
+        "restaurant_id": "R001",
+        "restaurant_name": "Mango Leaf",
+        "items": [
+            {
+                "dish_id": "D0001",
+                "restaurant_id": "R001",
+                "restaurant_name": "Mango Leaf",
+                "quantity": 1,
+                "unit_price": 10,
+                "subtotal": 10,
+                "available": True,
+            },
+            {
+                "dish_id": "D0027",
+                "restaurant_id": "R002",
+                "restaurant_name": "Chettinad Kitchen",
+                "quantity": 1,
+                "unit_price": 20,
+                "subtotal": 20,
+                "available": True,
+            },
+        ],
+        "restaurant_groups": [
+            {"restaurant_id": "R001"},
+            {"restaurant_id": "R002"},
+        ],
+        "subtotal": 30,
+    }
+
+    assert store.matches_current_cart(
+        pending=pending,
+        cart=cart,
+        current_address=user.address,
+    )
+    cart["items"][1]["restaurant_id"] = "R001"
+    assert not store.matches_current_cart(
+        pending=pending,
+        cart=cart,
         current_address=user.address,
     )
 
@@ -2095,11 +2263,13 @@ def test_mcp_client_forwards_bearer_token_and_discovers_tools(monkeypatch):
                         "search_restaurants",
                         "get_menu",
                         "add_to_cart",
+                        "remove_from_cart",
                         "view_cart",
                         "preview_order",
                         "place_order",
                         "track_order",
                         "cancel_order",
+                        "list_orders",
                     )
                 ]
             )
@@ -2132,7 +2302,7 @@ def test_mcp_client_forwards_bearer_token_and_discovers_tools(monkeypatch):
 
     tools, result = asyncio.run(run())
     assert captured["headers"] == {"Authorization": "Bearer test-bearer"}
-    assert len(tools) == 8
+    assert len(tools) == 10
     assert result == {"ok": True}
 
 
@@ -2465,6 +2635,75 @@ def test_mcp_client_result_error_does_not_leak_server_text(monkeypatch):
         asyncio.run(run())
     assert str(exc.value) == "MCP tool execution failed"
     assert "raw-confirmation-id" not in str(exc.value)
+
+
+def test_mcp_client_preserves_only_standardized_dietary_rejection(monkeypatch):
+    rejection = (
+        "This dish cannot be added because your profile diet preference is "
+        "Vegetarian. This dish is classified as Non-Vegetarian. Update your "
+        "diet preference in Profile if you want to order it."
+    )
+
+    class FakeTransport:
+        async def __aenter__(self):
+            return object(), object(), lambda: None
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return None
+
+    class ErrorSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return None
+
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, name, arguments):
+            return CallToolResult(
+                content=[TextContent(type="text", text=rejection)],
+                isError=True,
+            )
+
+    monkeypatch.setattr(
+        "app.agent.mcp_client.streamable_http_client",
+        lambda *args, **kwargs: FakeTransport(),
+    )
+    monkeypatch.setattr(
+        "app.agent.mcp_client.ClientSession",
+        lambda *args, **kwargs: ErrorSession(),
+    )
+
+    async def run():
+        async with MCPClient(
+            url="http://127.0.0.1:8000/mcp",
+            bearer_token="test-bearer",
+            httpx_client_factory=lambda **kwargs: httpx.AsyncClient(),
+        ) as client:
+            client._tools = {
+                "add_to_cart": Tool(
+                    name="add_to_cart",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "dish_id": {"type": "string"},
+                            "quantity": {"type": "integer"},
+                        },
+                        "required": ["dish_id", "quantity"],
+                        "additionalProperties": False,
+                    },
+                )
+            }
+            await client.call_tool(
+                "add_to_cart",
+                {"dish_id": "D0002", "quantity": 1},
+            )
+
+    with pytest.raises(MCPToolError) as exc:
+        asyncio.run(run())
+    assert str(exc.value) == rejection
 
 
 def test_explicit_confirmation_detector():

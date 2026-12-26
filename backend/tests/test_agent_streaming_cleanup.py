@@ -230,7 +230,8 @@ def test_gemini_provider_streams_incremental_sdk_chunks(monkeypatch):
                                     id="stream-call",
                                     name="search_restaurants",
                                     args={"filters": {"city": "Bengaluru"}},
-                                )
+                                ),
+                                thought_signature=b"preserve-this-signature",
                             ),
                         ],
                     )
@@ -296,6 +297,9 @@ def test_gemini_provider_streams_incremental_sdk_chunks(monkeypatch):
     assert calls[0].args == {
         "filters": {"city": "Bengaluru", "vegetarian": True}
     }
+    assert response.candidates[0].content.parts[1].thought_signature == (
+        b"preserve-this-signature"
+    )
 
 
 async def _append(values, value):

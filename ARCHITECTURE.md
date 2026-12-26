@@ -3,7 +3,7 @@
 ## Architecture diagram
 
 ```text
-Future React Frontend (not implemented)
+React / Vite Frontend
      |
      v
 FastAPI Commerce API <---- Gemini Genie Agent
@@ -43,18 +43,27 @@ creation/update timestamps. Diet and positive-budget checks are enforced at the
 database layer. Email is unique/indexed, and city/diet are indexed for profile
 and future discovery queries.
 
-`carts` has one row per user and an optional restaurant. `cart_items` references
-the cart and dish, stores a positive quantity, and has a unique cart/dish
-constraint. `orders` stores the user, restaurant, status, subtotal, delivery fee,
-final total, delivery address, and timestamps. `order_items` stores immutable
-name, price, quantity, and subtotal snapshots and optionally references the
-original dish.
+`carts` has one row per user and an optional legacy primary restaurant reference.
+`cart_items` references the cart and dish, stores a positive quantity, and has a
+unique cart/dish constraint. Restaurant groups are derived from each item's
+current dish restaurant. `orders` stores the user, a legacy primary restaurant,
+shared status, combined subtotal, delivery fee, final total, delivery address,
+creation/update timestamps, and nullable UTC timestamps for acceptance,
+preparation, dispatch, and delivery. `created_at` is the authoritative placement
+time. `order_items` stores immutable restaurant id/name, dish name, price,
+quantity, and subtotal snapshots and optionally references the original dish.
 
 `checkout_confirmations` stores a SHA-256 hash of the raw confirmation ID,
-authenticated user and restaurant ownership, exact checkout snapshot and hash,
+authenticated user and legacy primary restaurant ownership, exact grouped
+checkout snapshot and hash,
 delivery address, item subtotal, delivery fee, final total, creation and expiry
 timestamps, consumption state, invalidation state, and the resulting order ID.
 The raw confirmation ID is never stored in the database.
+
+Order timestamps are generated in UTC. PostgreSQL retains the timezone on
+`timestamptz`; SQLite stores these UTC values without offset metadata. API
+schemas restore UTC for naive SQLite reads and serialize order timestamps with
+an explicit `Z`, without rewriting historical rows.
 
 `conversations` stores the authenticated user and timestamps.
 `conversation_messages` stores role/content history scoped to a conversation.
@@ -81,8 +90,9 @@ cart, and authenticated order routers. Each protected route resolves the user
 from the bearer token and passes that user id to the service layer. No route
 accepts a frontend-supplied user id.
 
-Restaurant queries use server-side filtering and pagination. Cart and order
-services load current dish prices and never accept prices from clients.
+Restaurant queries use server-side filtering and pagination; city searches are
+case-insensitive partial matches. Cart and order services load current dish
+prices and never accept prices from clients.
 
 `POST /api/chat` and `POST /api/chat/stream` resolve the authenticated user and
 bearer token from JWT dependencies. The JSON route preserves its response
@@ -103,15 +113,84 @@ conversation response and are not persisted in a separate trace store.
 
 ## Cart and order flow
 
-1. `POST /api/cart/items` validates the dish and availability, creates or loads
-   the authenticated user's cart, and rejects a different restaurant.
-2. Cart reads and mutations are scoped by `Cart.user_id`.
-3. `POST /api/orders/preview` validates the cart and recalculates all amounts.
-4. `POST /api/orders` locks the cart row where supported, validates the
-   restaurant and dishes again, creates order/order-item snapshots, clears the
-   cart, and commits as one transaction.
-5. Order reads, tracking, and cancellation always filter by the authenticated
+1. REST and MCP cart additions/quantity changes validate every current cart item
+   against the authenticated user's current database profile before mutation.
+   The same central rule checks allergens, the dataset's `veg_type`, and Jain
+   compatibility; unknown classifications are rejected.
+2. Cart reads and mutations are scoped by `Cart.user_id`. Reads annotate retained
+   items that became restricted after a profile change so users can remove them.
+3. `POST /api/orders/preview` validates every cart item and recalculates amounts.
+4. REST placement and MCP confirmation consumption revalidate the profile and
+   all cart items immediately before creating an order. Profile changes
+   invalidate outstanding REST/MCP and Genie checkout confirmations.
+5. `POST /api/orders` locks the cart row where supported, validates the
+   availability of every restaurant and dish again, creates one combined order
+   with restaurant-aware item snapshots, clears the cart, and commits as one
+   transaction. Preview/order responses group items and subtotals per restaurant
+   while retaining legacy flat fields and a primary restaurant field.
+6. Order reads, tracking, and cancellation always filter by the authenticated
    user id.
+
+## Order lifecycle simulator
+
+`python -m app.services.order_simulator` runs a separate polling process; the
+FastAPI lifespan never starts the worker, preventing accidental one-per-API-
+worker duplication. The worker polls every `ORDER_SIMULATOR_POLL_SECONDS`
+(default 1 second) and atomically updates the existing order row with a
+conditional `status = expected_previous_status` update. It records each stage
+timestamp in the same commit, advances at most one stage per order per poll,
+and does not touch cancelled or delivered orders. Stage timestamps and status
+are durable, so restarting the worker does not reset elapsed progress. Multiple
+worker processes are safe against duplicate transitions because the conditional
+update and unset target timestamp are checked by the database.
+
+The worker is mandatory: launching FastAPI alone will leave a new order in
+`PLACED`. Start it from `backend/` with
+`python -m app.services.order_simulator`. At startup it verifies the database
+connection and logs each poll's eligible count, committed order/status
+transitions, skipped conditional updates, and sanitized recoverable database
+errors. API and simulator startup logs include a shared, non-secret database
+target ID for confirming they use the same database. A failed candidate is
+rolled back and does not prevent other orders from being processed. Relative
+SQLite URLs are anchored to the backend directory, so API and simulator
+processes use the same local database regardless of their shell working
+directory. Both load the same configured `.env` files.
+
+The development delays are `ORDER_ACCEPT_DELAY_SECONDS=15`,
+`ORDER_PREPARING_DELAY_SECONDS=30`, `ORDER_DISPATCH_DELAY_SECONDS=60`, and
+`ORDER_DELIVERY_DELAY_SECONDS=90`. Each delay starts from the actual timestamp
+of the prior stage. Values must be non-negative. Existing in-progress orders
+whose prior stage timestamp predates this schema use their recorded `updated_at`
+as the scheduling anchor only; the API does not mislabel it as placement time
+or invent missing historical stage timestamps.
+
+There are no restaurant-specific fulfillment records, so a combined order has
+one shared lifecycle for every restaurant group. A transition is held until
+every restaurant represented in its order items exists and is open; no group
+or item is split, discarded, or independently advanced. This models acceptance
+and fulfillment of the combined order as one unit.
+
+The startup migration adds nullable stage columns and preserves existing order
+rows and timestamps. API order details, REST tracking, and MCP `track_order`
+return the same lifecycle description, five-stage timeline, per-stage UTC
+timestamps, next expected stage, and delivered/cancelled flags. The UI polls
+the tracking API every five seconds only while an order is active; it never
+advances status locally.
+
+The response's `lifecycle` object contains `current_status_description`,
+`stages` (each with status, title, description, `occurred_at`, `is_completed`,
+and `is_current`), `completed_stages`, `next_expected_stage`, `is_delivered`,
+and `is_cancelled`. Missing timestamps for historical stages remain `null`
+rather than being inferred from placement time.
+
+`ensure_multi_restaurant_schema` is an idempotent additive startup/seeding
+migration. It removes the redundant `(user_id, restaurant_id)` cart constraint
+without dropping cart rows, backfills restaurant snapshots on existing order
+items from their legacy order, and preserves existing orders. SQLite rebuilds
+only the cart table inside a bounded transaction while preserving IDs and
+cart-item references; PostgreSQL uses additive columns and drops the named
+constraint. Active legacy single-restaurant checkout snapshots remain
+comparable to the current snapshot.
 
 The commerce API preview has no confirmation ID. The MCP preview flow adds a
 backend-owned, short-lived confirmation record before placement.
@@ -129,16 +208,18 @@ active database user. The SDK stores that authenticated user in its request
 context variable. Tool handlers read the user ID from that context; they never
 accept a user ID from tool arguments.
 
-The eight implemented tools call existing commerce services:
+The ten implemented tools call existing commerce services:
 
 - `search_restaurants` -> `restaurant_service.search_restaurants`
 - `get_menu` -> `restaurant_service.list_dishes_page`
 - `add_to_cart` -> `cart_service.add_to_cart`
+- `remove_from_cart` -> `cart_service.remove_cart_item`
 - `view_cart` -> `cart_service.view_cart`
 - `preview_order` -> `confirmation_service.create_checkout_preview`
 - `place_order` -> `confirmation_service.consume_checkout_confirmation`
 - `track_order` -> `order_service.get_order`
 - `cancel_order` -> `order_service.cancel_order`
+- `list_orders` -> `order_service.list_orders`
 
 Tool inputs are validated by Pydantic and reject additional properties. Results
 use structured Pydantic response models. Commerce errors are converted to
@@ -148,16 +229,19 @@ The MCP server uses `json_response=True`, `stateless_http=True`, and the SDK's
 transport security defaults. It does not expose an OAuth authorization server;
 the existing Twiggy JWT remains the bearer credential.
 
-The MCP server exposes all eight tools listed above. The current scope is
-limited to discovery, cart, checkout confirmation, placement, tracking, and
-cancellation.
+The MCP server exposes all ten tools listed above. The current scope includes
+discovery, cart additions/removals, checkout confirmation, placement, tracking,
+order history, and cancellation.
 
-Current dietary limitation: user profiles support `veg`, `nonveg`, `jain`, and
-`eggetarian`, while the official dish dataset uses `veg_type` (`veg`, `egg`,
-`nonveg`) and `jain_friendly`. The current MCP cart tools do not enforce dietary
-or allergen restrictions. Backend guardrails must be implemented and tested
-before the architecture can claim that diet, allergen, or Jain compatibility is
-enforced.
+The MCP cart and checkout tools use the same database-backed dietary validation
+as REST. The current authenticated profile is authoritative: `veg` permits
+only `veg`, `eggetarian` permits `veg` and `egg`, `jain` requires `veg` and
+`jain_friendly`, and `nonveg` permits known dataset classifications. All diets
+reject matching allergens; missing or unknown dish classifications are denied.
+The Genie MCP client preserves only standardized dietary rejection messages so
+Genie can explain them without exposing internal tool or database errors.
+`get_menu` applies the current authenticated profile and allergen restrictions
+before pagination, so Genie receives only eligible dishes.
 
 ## Gemini agent flow
 
@@ -195,9 +279,11 @@ Gemini API failures, malformed responses, and timeouts are surfaced as explicit
 backend errors. Regular tests mock Gemini; an optional real-key test is skipped
 unless `GEMINI_API_KEY` is configured.
 
-The `frontend/` directory currently contains only a placeholder. A usable
-React/Vite/Tailwind Genie web interface remains outstanding; the backend SSE
-contract does not satisfy that frontend requirement by itself.
+The React/Vite/Tailwind interface includes Explore, cart, combined checkout,
+orders, profile, and Genie screens. Explore city input is controlled locally,
+debounced for 300 ms, and uses the backend's case-insensitive partial matching.
+Cart and order screens show per-restaurant item groups and subtotals while
+checkout remains a single combined order.
 
 ## Agent checkout consent
 
@@ -288,9 +374,10 @@ ID; it is not the MCP confirmation workflow.
 
 ## Guardrail implementation
 
-The backend will enforce diet compatibility, allergen exclusions, Jain rules,
+The backend enforces diet compatibility, allergen exclusions, Jain rules,
 closed restaurants, order totals, confirmation ownership/expiry, and cross-user
-access independently of model instructions.
+access independently of model instructions. Cart mutation and checkout paths
+share the same dietary rule service; browser labels are advisory only.
 
 ## Technical trade-offs
 

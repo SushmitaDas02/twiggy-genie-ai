@@ -8,7 +8,6 @@ class Cart(Base):
     __tablename__ = "carts"
     __table_args__ = (
         UniqueConstraint("user_id", name="uq_carts_user_id"),
-        UniqueConstraint("user_id", "restaurant_id", name="uq_carts_user_restaurant"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

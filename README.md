@@ -16,9 +16,12 @@ MCP Python server using streamable HTTP.
 - Argon2id password hashing and expiring JWT access tokens
 - Fresh evaluation users from `POST /api/eval/token`
 - Restaurant discovery, detail, and menu APIs
-- Authenticated cart add, update, remove, view, and clear operations
+- Case-insensitive partial city search with debounced Explore requests
+- Authenticated multi-restaurant cart add, update, remove, view, and clear operations
 - Backend-calculated checkout preview and order placement
+- One combined checkout/order with restaurant-group subtotals and per-item restaurant snapshots
 - Order listing, detail, tracking, cancellation, and lifecycle transitions
+- Durable backend order lifecycle simulation with per-stage UTC timestamps
 - Order-item price snapshots and cart clearing after successful placement
 - Authenticated MCP Streamable HTTP server at `/mcp`
 - MCP tools for restaurant search, menu retrieval, cart, checkout preview,
@@ -29,9 +32,6 @@ MCP Python server using streamable HTTP.
 
 ## Remaining project work
 
-- The repository does not yet contain a usable Genie web interface. The
-  `frontend/` directory is only a placeholder; the React/Vite/Tailwind client
-  remains outstanding.
 - Competition evaluation reporting remains outstanding.
 
 ## Technology stack
@@ -55,6 +55,57 @@ python seed_database.py --reset
 uvicorn app.main:app --reload
 ```
 
+From the repository root, open a second terminal and start the durable
+simulator:
+
+```powershell
+cd backend
+python -m app.services.order_simulator
+```
+
+The simulator is required; starting only FastAPI leaves orders at `PLACED`.
+The API does not spawn an in-process simulator. Run one dedicated simulator
+process per database deployment; it polls persisted orders and uses conditional
+database updates, so restarts retain progress and overlapping workers cannot
+apply the same transition twice. API and simulator startup logs include the
+same non-secret database target ID when they use the same configured database.
+Simulator logs also report eligible-order counts, committed transitions, and
+recoverable failures without logging credentials or checkout confirmation IDs.
+Stop it with `Ctrl+C`. A combined order pauses while any included restaurant is
+closed or unavailable; restaurant groups share one order-level lifecycle.
+
+Relative SQLite URLs such as `sqlite:///./twiggy.db` resolve against the
+repository's `backend/` directory, not the terminal's current directory. The API
+and simulator therefore open the same local database even if launched from
+different working directories. Both read the same root/backend `.env` files and
+process environment.
+
+## Frontend setup
+
+The React/Vite client is in `frontend/` and consumes the existing authenticated
+FastAPI endpoints. Start the backend first, then in another PowerShell window:
+
+```powershell
+cd frontend
+npm install
+copy .env.example .env
+npm run dev
+```
+
+`VITE_API_BASE_URL` is optional for local development; it defaults to
+`http://127.0.0.1:8000`, and API failures are shown in the UI when the backend
+is offline. Set it in `frontend/.env` to use another backend origin. For
+deployment, serve the frontend and API on the same origin through a reverse
+proxy, or configure an explicit trusted CORS policy in the API deployment; the
+backend does not enable permissive CORS by default. Only public API URLs belong
+in `VITE_` variables—never put Gemini keys, JWT signing secrets, or other
+credentials in frontend configuration.
+
+The client supports restaurant search and menus, signup/login, backend cart
+management, explicit preview-then-place checkout, Genie SSE chat and sanitized
+tool traces, order status and cancellation, and profile preferences. See
+[`frontend/README.md`](frontend/README.md) for the UI, test, and event details.
+
 ## Environment variables
 
 See `.env.example`. Never commit real API keys or secrets.
@@ -62,7 +113,7 @@ See `.env.example`. Never commit real API keys or secrets.
 Agent settings:
 
 - `GEMINI_API_KEY`: required for live Gemini calls; regular tests use mocks.
-- `GEMINI_MODEL`: Gemini model name, default `gemini-2.5-flash`.
+- `GEMINI_MODEL`: Gemini model name, default `gemini-3.5-flash-lite`.
 - `GEMINI_TIMEOUT_SECONDS`: Gemini request timeout.
 - `GEMINI_MAX_TOOL_ITERATIONS`: maximum sequential Gemini tool-call iterations.
 - `GEMINI_MAX_TOOL_CALLS`: maximum total MCP tool calls attempted per chat turn.
@@ -73,6 +124,14 @@ Agent settings:
 - `MCP_SERVER_URL`: Streamable HTTP MCP endpoint, default `/mcp`.
 - `CHECKOUT_CONFIRMATION_ENCRYPTION_KEY`: dedicated Fernet key for pending
   confirmation IDs. Generate it independently from JWT and Gemini secrets.
+- Restart the API after changing `.env`; settings are loaded when the process
+  starts. The API startup log reports the configured Gemini model name.
+- `ORDER_ACCEPT_DELAY_SECONDS`, `ORDER_PREPARING_DELAY_SECONDS`,
+  `ORDER_DISPATCH_DELAY_SECONDS`, and `ORDER_DELIVERY_DELAY_SECONDS`: delays
+  between order stages (defaults 15, 30, 60, and 90 seconds). Values must be
+  non-negative; tune them for realistic production fulfillment.
+- `ORDER_SIMULATOR_POLL_SECONDS`: simulator polling interval (default 1 second,
+  must be positive).
 
 Generate a Fernet key with:
 
@@ -151,6 +210,19 @@ Invalid credentials return `401`.
 
 Send the token as `Authorization: Bearer <access_token>`. Profiles are selected
 from the token's subject; clients cannot choose another user's profile id.
+Dietary and allergen restrictions are read from this current database profile.
+Profile changes invalidate outstanding checkout confirmations and cause the
+frontend cart to refresh its restriction status.
+
+Cart additions, quantity updates, checkout previews, and order placement enforce
+the profile on the backend. `veg` permits only verified `veg` dishes;
+`eggetarian` permits `veg` and verified `egg` dishes; `jain` requires both
+`veg_type=veg` and `jain_friendly=true`; `nonveg` permits known dataset
+classifications. Every diet still rejects matching profile allergens. Missing
+or unknown classifications are rejected. The official dataset's `veg_type`
+field, not a dish name, is authoritative. Existing cart items remain visible
+after a profile change, are marked with the reason they are restricted, and
+must be removed before checkout.
 
 ### Obtain an evaluation token
 
@@ -195,7 +267,7 @@ Conversation history is stored per authenticated user. A client cannot read or
 continue another user's conversation. A new conversation starts with empty
 history and no pending checkout.
 
-The agent uses the official `google-genai` SDK and discovers the eight MCP tools
+The agent uses the official `google-genai` SDK and discovers the ten MCP tools
 from `/mcp`. It forwards the current request's bearer token to the MCP client.
 The MCP client validates tool names and JSON arguments before execution.
 
@@ -236,7 +308,7 @@ separate cross-user trace collection.
 
 Clients should render `assistant_delta` text as it arrives and display tool
 traces as compact activity entries (tool name, status, and safe summary), not
-as executable arguments. The frontend is not implemented in this repository.
+as executable arguments.
 
 ### Historical conversation secret cleanup
 
@@ -308,6 +380,8 @@ The official dataset has no dish description or category field. Dish
 dish name text without creating a replacement field. Dish `available` is derived
 from the restaurant's official `is_open` value because the dataset has no
 per-dish availability field.
+The `city` filter is a case-insensitive partial match so Explore can progressively
+search as a user types.
 
 ### Cart
 
@@ -317,8 +391,10 @@ per-dish availability field.
 - `DELETE /api/cart/items/{dish_id}`
 - `DELETE /api/cart`
 
-The backend recalculates every subtotal from the current dish price. A cart
-cannot mix restaurants, and quantities must be positive.
+The backend recalculates every subtotal from the current dish price. A cart can
+contain items from multiple restaurants; `restaurant_groups` contains each
+restaurant's items and subtotal. The flattened `items`, `restaurant_id`, and
+`restaurant_name` fields remain available for existing clients.
 
 ### Orders
 
@@ -330,8 +406,18 @@ cannot mix restaurants, and quantities must be positive.
 - `POST /api/orders/{order_id}/cancel` cancels an eligible order.
 
 Order placement rejects empty carts, closed restaurants, unavailable dishes,
-and inconsistent cart contents. Order items store name, price, quantity, and
-subtotal snapshots.
+and inconsistent cart contents. Every restaurant represented in the cart must
+be open at checkout. One order is created for the complete cart, with a combined
+total and a shared order lifecycle. Responses include `restaurant_groups`, and
+each order item stores its restaurant id/name as well as immutable dish name,
+price, quantity, and subtotal snapshots.
+
+Order placement and modification timestamps are stored as UTC and serialized
+with an explicit `Z` offset. SQLite removes timezone metadata from stored
+`DateTime(timezone=True)` values; application-generated timestamps use UTC, so
+naive historical SQLite values are interpreted as UTC on API serialization
+without rewriting the stored records. The UI displays `created_at` as the
+placement time and formats it in the browser's local timezone.
 
 The commerce API preview is intentionally basic and does not create a
 confirmation ID. The MCP `preview_order` tool adds the persistent, expiring
@@ -370,16 +456,19 @@ Local MCP client configuration example:
 }
 ```
 
-The MCP server currently exposes exactly eight tools:
+The MCP server currently exposes ten tools:
 
 - `search_restaurants`
   - `search`, `city`, `cuisine`, `vegetarian`, `min_rating`, `price_min`,
     `price_max`, `page`, `page_size`
 - `get_menu`
   - required `restaurant_id`; optional `category`, `veg_type`, `page`,
-    `page_size`
+    `page_size`; results are filtered by the authenticated user's dietary and
+    allergen profile
 - `add_to_cart`
-  - required `dish_id`, `quantity`
+  - required `dish_id`; optional `quantity` (defaults to 1)
+- `remove_from_cart`
+  - required `dish_id`
 - `view_cart`
   - no arguments
 - `preview_order`
@@ -392,18 +481,20 @@ The MCP server currently exposes exactly eight tools:
   - required `order_id`
 - `cancel_order`
   - required `order_id`
+- `list_orders`
+  - no arguments; lists only the authenticated user's orders, newest first
 
 All tool input schemas reject additional properties. The server returns
 structured Pydantic results and reuses the existing restaurant, menu, and cart
-services. It does not accept `user_id` or frontend-supplied prices.
+services. It does not accept `user_id` or frontend-supplied prices. Genie chat
+history remains available while navigating between app pages in the same login
+session.
 
-Current dietary limitation: user profiles support `veg`, `nonveg`, `jain`, and
-`eggetarian`. The official dish dataset uses `veg_type` (`veg`, `egg`, `nonveg`)
-and `jain_friendly`. The current MCP cart tools do not yet enforce dietary or
-allergen restrictions. `add_to_cart` validates dish existence, availability,
-quantity, and the single-restaurant rule, but it does not compare a dish against
-the authenticated user's diet, allergens, or Jain preference. Do not treat
-dietary safety as implemented until backend guardrails are added and tested.
+MCP cart and checkout tools reuse the same backend profile validation as REST.
+Dietary and allergen rejections are returned as readable tool errors; Genie
+explains that the rejected dish was not added and can offer a suitable
+alternative. Unknown dish classifications are rejected rather than inferred
+from dish names.
 
 ### MCP checkout confirmation workflow
 

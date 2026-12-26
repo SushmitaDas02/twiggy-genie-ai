@@ -111,12 +111,15 @@ class GeminiProvider:
                                 "id": function_call.id,
                                 "name": function_call.name,
                                 "args": {},
+                                "thought_signature": part.thought_signature,
                             },
                         )
                         _merge_stream_args(
                             current["args"],
                             function_call.args or {},
                         )
+                        if part.thought_signature is not None:
+                            current["thought_signature"] = part.thought_signature
             parts: list[types.Part] = []
             if text_parts:
                 parts.append(types.Part(text="".join(text_parts)))
@@ -127,7 +130,8 @@ class GeminiProvider:
                             id=function_call["id"],
                             name=function_call["name"],
                             args=function_call["args"],
-                        )
+                        ),
+                        thought_signature=function_call["thought_signature"],
                     )
                 )
             return types.GenerateContentResponse(

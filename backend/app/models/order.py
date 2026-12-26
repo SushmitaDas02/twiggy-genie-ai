@@ -63,6 +63,22 @@ class Order(Base):
         nullable=False,
         default=lambda: datetime.now(UTC),
     )
+    accepted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    preparing_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    out_for_delivery_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -104,6 +120,12 @@ class OrderItem(Base):
         nullable=True,
         index=True,
     )
+    restaurant_id: Mapped[str] = mapped_column(
+        String(16),
+        ForeignKey("restaurants.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    restaurant_name: Mapped[str] = mapped_column(String(255), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     price: Mapped[int] = mapped_column(Integer, nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)

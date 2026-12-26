@@ -177,13 +177,46 @@ class PendingCheckoutStore:
         if len(preview_items) != len(cart_items):
             return False
 
+        preview_groups = preview.get("restaurant_groups", [])
+        cart_groups = cart.get("restaurant_groups", [])
+        if (
+            (len(preview_groups) > 1 or len(cart_groups) > 1)
+            and any(
+                not item.get("restaurant_id")
+                for item in preview_items + cart_items
+            )
+        ):
+            return False
+
         item_subtotal = 0
         for preview_item, cart_item in zip(preview_items, cart_items):
+            preview_restaurant_id = preview_item.get(
+                "restaurant_id",
+                preview.get("restaurant_id"),
+            )
+            cart_restaurant_id = cart_item.get(
+                "restaurant_id",
+                cart.get("restaurant_id"),
+            )
+            preview_restaurant_name = preview_item.get(
+                "restaurant_name",
+                preview.get("restaurant_name"),
+            )
+            cart_restaurant_name = cart_item.get(
+                "restaurant_name",
+                cart.get("restaurant_name"),
+            )
             if (
                 preview_item.get("dish_id") != cart_item.get("dish_id")
                 or preview_item.get("quantity") != cart_item.get("quantity")
                 or preview_item.get("price") != cart_item.get("unit_price")
                 or preview_item.get("subtotal") != cart_item.get("subtotal")
+                or preview_restaurant_id != cart_restaurant_id
+                or (
+                    preview_restaurant_name is not None
+                    and cart_restaurant_name is not None
+                    and preview_restaurant_name != cart_restaurant_name
+                )
                 or cart_item.get("available") is not True
             ):
                 return False

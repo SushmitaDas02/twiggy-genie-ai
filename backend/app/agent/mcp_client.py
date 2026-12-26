@@ -10,6 +10,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.types import Tool
 
 from app.agent.errors import MCPClientError, MCPToolError
+from app.services.dietary_rules import safe_dietary_rejection
 
 
 logger = logging.getLogger(__name__)
@@ -18,11 +19,13 @@ ALLOWED_MCP_TOOLS = {
     "search_restaurants",
     "get_menu",
     "add_to_cart",
+    "remove_from_cart",
     "view_cart",
     "preview_order",
     "place_order",
     "track_order",
     "cancel_order",
+    "list_orders",
 }
 
 
@@ -146,11 +149,15 @@ class MCPClient:
             logger.warning("MCP tool execution failed", extra={"tool": name})
             raise MCPClientError("MCP tool transport failed") from exc
         if result.isError:
-            error_text = " ".join(
+            error_message = " ".join(
                 item.text
                 for item in result.content
                 if hasattr(item, "text") and item.text
-            ).casefold()
+            )
+            dietary_rejection = safe_dietary_rejection(error_message)
+            if dietary_rejection is not None:
+                raise MCPToolError(dietary_rejection)
+            error_text = error_message.casefold()
             safe_failures = {
                 "confirmation has already been consumed": (
                     "Confirmation has already been consumed"

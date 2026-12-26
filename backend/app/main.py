@@ -1,15 +1,11 @@
 from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI
+from sqlalchemy import text
 
 from app.config import get_settings
-from app.database import (
-    Base,
-    engine,
-    ensure_agent_schema,
-    ensure_pending_claim_schema,
-    ensure_sqlite_commerce_schema,
-)
+from app.database import database_target_id, engine, initialize_database
 import app.models  # noqa: F401 - registers SQLAlchemy models
 from app.api.auth import router as auth_router
 from app.api.cart import router as cart_router
@@ -18,18 +14,25 @@ from app.api.orders import router as orders_router
 from app.api.restaurants import router as restaurant_router
 from app.mcp_server.server import mcp_mount
 
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    secret = get_settings().jwt_secret_key
+    settings = get_settings()
+    secret = settings.jwt_secret_key
     if len(secret.encode("utf-8")) < 32:
         raise RuntimeError(
             "JWT_SECRET_KEY must contain at least 32 bytes before starting the API"
         )
-    ensure_sqlite_commerce_schema()
-    ensure_agent_schema()
-    Base.metadata.create_all(bind=engine)
-    ensure_pending_claim_schema()
+    initialize_database()
+    with engine.connect() as connection:
+        connection.execute(text("SELECT 1"))
+    logger.info(
+        "API database connection established; target_id=%s",
+        database_target_id(),
+    )
+    logger.info("Genie Gemini model configured: %s", settings.gemini_model)
     async with mcp_mount.lifespan():
         yield
 
