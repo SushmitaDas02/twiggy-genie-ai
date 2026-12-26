@@ -10,6 +10,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 class Settings(BaseSettings):
     database_url: str = "sqlite:///./twiggy.db"
     gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_timeout_seconds: float = Field(default=30, gt=0)
+    gemini_max_tool_iterations: int = Field(default=8, ge=1, le=20)
+    gemini_max_tool_calls: int = Field(default=8, ge=1, le=40)
+    agent_claim_lease_seconds: int = Field(default=120, ge=10, le=900)
+    mcp_server_url: str = "http://127.0.0.1:8000/mcp"
+    checkout_confirmation_encryption_key: str = ""
     mcp_bearer_token: str = ""
     jwt_secret_key: str = ""
     jwt_algorithm: str = "HS256"

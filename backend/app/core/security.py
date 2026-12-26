@@ -26,6 +26,19 @@ def verify_password(password: str, password_hash: str) -> bool:
     return password_hasher.verify(password, password_hash)
 
 
+def get_bearer_token(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> str:
+    unauthorized = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired access token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if credentials is None:
+        raise unauthorized
+    return credentials.credentials
+
+
 def decode_access_token(token: str) -> dict[str, Any] | None:
     settings = get_settings()
     if len(settings.jwt_secret_key.encode("utf-8")) < 32:

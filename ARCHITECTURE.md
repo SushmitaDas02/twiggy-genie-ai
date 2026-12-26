@@ -3,12 +3,13 @@
 ## Architecture diagram
 
 ```text
-React Frontend
+Future React Frontend (not implemented)
      |
      v
 FastAPI Commerce API <---- Gemini Genie Agent
      |                           |
-     |                           v
+     |                     MCP client (Streamable HTTP)
+     |                           |
      +----------------------> MCP tool handlers
                                     |
                                     v
@@ -55,6 +56,15 @@ delivery address, item subtotal, delivery fee, final total, creation and expiry
 timestamps, consumption state, invalidation state, and the resulting order ID.
 The raw confirmation ID is never stored in the database.
 
+`conversations` stores the authenticated user and timestamps.
+`conversation_messages` stores role/content history scoped to a conversation.
+`pending_checkouts` stores the conversation/user ownership, Fernet-encrypted
+confirmation ID, SHA-256 verification hash, sanitized preview JSON, expiry,
+consumption, and invalidation state. It also stores an `ACTIVE` / `CLAIMED` /
+`COMPLETED` / `INVALIDATED` placement state, a unique claim ID, claim timestamp,
+bounded lease expiry, and resulting order reference. Raw confirmation IDs are
+never stored in conversation history or pending preview JSON.
+
 Email, user/cart ownership, restaurant/dish relationships, status values,
 positive quantities, and non-negative totals are enforced through database
 constraints and SQLAlchemy relationships. Order final totals must equal item
@@ -73,6 +83,23 @@ accepts a frontend-supplied user id.
 
 Restaurant queries use server-side filtering and pagination. Cart and order
 services load current dish prices and never accept prices from clients.
+
+`POST /api/chat` and `POST /api/chat/stream` resolve the authenticated user and
+bearer token from JWT dependencies. The JSON route preserves its response
+contract and returns sanitized `tool_traces`. The streaming route emits SSE
+events (`message_start`, `assistant_delta`, `tool_call`, `tool_result`,
+`checkout_preview`, and terminal `message_complete` or `error`) using the
+Gemini SDK's incremental content stream. Both routes use the bearer token only
+for the MCP client session. They do not accept a client-supplied user ID or
+store bearer tokens in conversation history.
+
+Tool traces describe actual MCP attempts and contain a sequence number, tool
+name, redacted arguments, execution status (`success`, `tool_error`, or
+`transport_error`), a safe result summary or generic error, and measured
+duration. Trace payloads exclude raw MCP results and credentials, and checkout
+confirmation IDs are redacted. SSE `tool_result` traces and the final JSON
+response use the same schema. Traces are scoped to the authenticated
+conversation response and are not persisted in a separate trace store.
 
 ## Cart and order flow
 
@@ -123,7 +150,7 @@ the existing Twiggy JWT remains the bearer credential.
 
 The MCP server exposes all eight tools listed above. The current scope is
 limited to discovery, cart, checkout confirmation, placement, tracking, and
-cancellation; Gemini and frontend integration remain separate phases.
+cancellation.
 
 Current dietary limitation: user profiles support `veg`, `nonveg`, `jain`, and
 `eggetarian`, while the official dish dataset uses `veg_type` (`veg`, `egg`,
@@ -131,6 +158,72 @@ Current dietary limitation: user profiles support `veg`, `nonveg`, `jain`, and
 or allergen restrictions. Backend guardrails must be implemented and tested
 before the architecture can claim that diet, allergen, or Jain compatibility is
 enforced.
+
+## Gemini agent flow
+
+The agent service:
+
+1. Loads or creates a conversation owned by the authenticated user.
+2. Persists the user message.
+3. Loads recent conversation history.
+4. Discovers MCP tools and converts their JSON input schemas to Gemini function
+   declarations.
+5. Calls the official `google-genai` SDK with a system instruction that marks
+   restaurant/menu/tool content as untrusted.
+6. Executes only discovered, allowlisted MCP tools.
+7. Returns MCP structured results to Gemini for sequential reasoning.
+8. Persists the final assistant response.
+
+`ConversationStore` redacts messages before insert and redacts legacy messages
+before placing them into Gemini history. To scrub the complete message table,
+including history older than the model context window, operators run
+`python -m app.agent.history_cleanup --batch-size 500` from `backend/`. The
+command uses bounded transactions, updates only changed message content, emits
+aggregate counts only, and can be safely rerun after failure. Running it again
+and seeing zero redacted rows verifies completion. There is no public cleanup
+endpoint.
+
+The agent uses a per-request MCP client session and forwards the current bearer
+token. It does not use a shared token or global current-user state.
+
+`GEMINI_MAX_TOOL_ITERATIONS` limits Gemini response rounds.
+`GEMINI_MAX_TOOL_CALLS` separately limits the total number of attempted MCP
+tool calls in one user turn. The counter includes calls returned together in one
+Gemini response and calls returned across multiple response rounds.
+
+Gemini API failures, malformed responses, and timeouts are surfaced as explicit
+backend errors. Regular tests mock Gemini; an optional real-key test is skipped
+unless `GEMINI_API_KEY` is configured.
+
+The `frontend/` directory currently contains only a placeholder. A usable
+React/Vite/Tailwind Genie web interface remains outstanding; the backend SSE
+contract does not satisfy that frontend requirement by itself.
+
+## Agent checkout consent
+
+The agent's deterministic backend consent state is a `PendingCheckout` row
+owned by both user and conversation. It is approvable only when unconsumed,
+uninvalidated, unexpired, and matched to the current profile address. A
+database-conditional claim reserves one attempt and expires after
+`AGENT_CLAIM_LEASE_SECONDS` (10–900 seconds; default 120). A live claim blocks
+other attempts; an abandoned claim can be recovered after the lease.
+
+`preview_order` returns a raw confirmation ID from MCP. The agent immediately:
+
+- Encrypts the raw ID with the dedicated Fernet key.
+- Stores the SHA-256 verification hash.
+- Stores sanitized preview JSON with `confirmation_id` removed.
+- Never passes the raw ID to Gemini or `/api/chat`.
+
+On explicit approval, the backend decrypts the ID, verifies the hash, and calls
+MCP `place_order` with `confirmed: true`. The agent does not trust Gemini to
+decide consent. Cart mutations invalidate pending state, and stale previews are
+rejected. Placement success stores `COMPLETED` and the order ID. Definitive
+failures release the claim; transport uncertainty leaves it claimed until
+recovery. Recovery retries the same confirmation, never a new one.
+
+Legacy plaintext pending-confirmation tables are invalidated and recreated
+without accepting old rows.
 
 ## Confirmation and placement flow
 
@@ -147,9 +240,11 @@ commit deferred. A conditional update consumes the confirmation and associates
 the order ID. The order, cart clearing, and confirmation consumption commit
 together.
 
-If the conditional update does not match, another request already consumed the
-confirmation. If order creation fails, the transaction rolls back, preserving
-the cart and leaving the confirmation unconsumed.
+If the conditional update does not match, the transaction rolls back. A retry
+for an already-consumed confirmation owned by the same user returns only the
+existing order referenced by that confirmation; it never creates another
+order. If order creation fails, the transaction rolls back, preserving the cart
+and leaving the confirmation unconsumed.
 
 Cart add, quantity update, remove, and clear operations invalidate outstanding
 confirmations for the user. Address profile changes invalidate confirmations.
@@ -157,9 +252,11 @@ Price, restaurant status, availability, address, or total changes are detected
 by revalidating the exact checkout snapshot immediately before placement.
 
 The database supports SQLite locally and PostgreSQL in production. PostgreSQL
-uses row locking; SQLite ignores `FOR UPDATE`. Both paths use conditional
-database updates for consumption replay protection, and the database constraints
-prevent a consumed confirmation from lacking an order ID.
+uses row locking; SQLite ignores `FOR UPDATE` and serializes conflicting writes
+at the database level. Both paths use conditional database updates for claims,
+completion, invalidation, and confirmation consumption. SQLite contention can
+return a transient database error, which leaves an uncompleted claim recoverable
+after its lease rather than permitting duplicate placement.
 
 ## Authentication design
 

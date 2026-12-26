@@ -23,11 +23,16 @@ MCP Python server using streamable HTTP.
 - Authenticated MCP Streamable HTTP server at `/mcp`
 - MCP tools for restaurant search, menu retrieval, cart, checkout preview,
   confirmed order placement, tracking, and cancellation
+- Gemini-powered authenticated chat agent using only MCP tools
+- Persisted, user-owned conversations and message history
+- Deterministic explicit checkout approval with encrypted pending confirmation IDs
 
-## Planned features
+## Remaining project work
 
-- Gemini Genie agent with MCP tool calls
-- Guardrails, evaluation report, and React frontend
+- The repository does not yet contain a usable Genie web interface. The
+  `frontend/` directory is only a placeholder; the React/Vite/Tailwind client
+  remains outstanding.
+- Competition evaluation reporting remains outstanding.
 
 ## Technology stack
 
@@ -54,6 +59,27 @@ uvicorn app.main:app --reload
 
 See `.env.example`. Never commit real API keys or secrets.
 
+Agent settings:
+
+- `GEMINI_API_KEY`: required for live Gemini calls; regular tests use mocks.
+- `GEMINI_MODEL`: Gemini model name, default `gemini-2.5-flash`.
+- `GEMINI_TIMEOUT_SECONDS`: Gemini request timeout.
+- `GEMINI_MAX_TOOL_ITERATIONS`: maximum sequential Gemini tool-call iterations.
+- `GEMINI_MAX_TOOL_CALLS`: maximum total MCP tool calls attempted per chat turn.
+- `AGENT_CLAIM_LEASE_SECONDS`: bounded durable checkout-claim lease (10–900
+  seconds; default 120). A lost MCP response stays claimed until the lease
+  expires, after which an explicit retry reconciles using the persisted MCP
+  confirmation and returns an existing order rather than creating a duplicate.
+- `MCP_SERVER_URL`: Streamable HTTP MCP endpoint, default `/mcp`.
+- `CHECKOUT_CONFIRMATION_ENCRYPTION_KEY`: dedicated Fernet key for pending
+  confirmation IDs. Generate it independently from JWT and Gemini secrets.
+
+Generate a Fernet key with:
+
+```powershell
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
 ## Database seeding
 
 The seeder reads the official JSON dataset preserved in `dataset/`:
@@ -71,6 +97,14 @@ The seeding is reproducible and retains the official ids, including `R001` and
 ```powershell
 cd backend
 pytest -q
+```
+
+The regular suite uses mocked Gemini responses and does not require a paid API
+call. A real Gemini integration test is optional:
+
+```powershell
+$env:GEMINI_API_KEY="..."
+pytest tests/test_agent_real_optional.py -q
 ```
 
 ## Authentication API
@@ -129,6 +163,129 @@ from the token's subject; clients cannot choose another user's profile id.
 The endpoint creates a new, distinct user for every request and returns exactly
 `{"token":"JWT_ACCESS_TOKEN"}`. Use that token as a bearer token with authenticated
 API/MCP operations. The generated user has no public signup credentials.
+
+## Conversational chat API
+
+`POST /api/chat` requires `Authorization: Bearer <JWT>`. The request accepts an
+optional `conversation_id` and a required message:
+
+```json
+{
+  "conversation_id": "optional-existing-conversation-id",
+  "message": "Find me a vegetarian dinner under 500"
+}
+```
+
+The response contains the conversation ID, assistant text, and optional
+structured cart/order data and sanitized tool traces:
+
+```json
+{
+  "conversation_id": "uuid",
+  "response": "I found...",
+  "confirmation_required": false,
+  "cart": null,
+  "order": null,
+  "pending_confirmation_expires_at": null,
+  "tool_traces": []
+}
+```
+
+Conversation history is stored per authenticated user. A client cannot read or
+continue another user's conversation. A new conversation starts with empty
+history and no pending checkout.
+
+The agent uses the official `google-genai` SDK and discovers the eight MCP tools
+from `/mcp`. It forwards the current request's bearer token to the MCP client.
+The MCP client validates tool names and JSON arguments before execution.
+
+### Streaming chat
+
+`POST /api/chat/stream` accepts the same authenticated request body as
+`POST /api/chat` and returns Server-Sent Events (`Content-Type:
+text/event-stream`). It uses Gemini's incremental `generate_content_stream`
+API; assistant text is not synthesized by splitting a completed response.
+Every event is encoded as `event: <name>` followed by one JSON `data:` line and
+a blank line:
+
+```text
+event: assistant_delta
+data: {"text":"I found two options."}
+
+```
+
+Event data:
+
+- `message_start`: `{"conversation_id":"..."}`
+- `assistant_delta`: `{"text":"..."}` (incremental, secret-redacted text)
+- `tool_call`: `{"sequence":1,"tool_name":"search_restaurants","arguments":{...}}`
+- `tool_result`: `{"trace":{...}}`
+- `checkout_preview`: `{"preview":{...}}` (confirmation ID omitted)
+- `message_complete`: the same response shape as `POST /api/chat`, including
+  `tool_traces`
+- `error`: a generic, sanitized `{"code":"...","message":"..."}` terminal event
+
+`tool_traces` represent actual MCP attempts, not unexecuted Gemini proposals.
+Each trace has `sequence`, `tool_name`, redacted `arguments`, `status`
+(`success`, `tool_error`, or `transport_error`), optional sanitized
+`result_summary`/`error`, and `duration_ms`. Traces omit raw tool output,
+authorization data, and checkout confirmation IDs. The SSE `tool_result` event
+and the final JSON/`message_complete` trace use the same schema. Traces are
+returned only in the authenticated request's response; they are not stored in a
+separate cross-user trace collection.
+
+Clients should render `assistant_delta` text as it arrives and display tool
+traces as compact activity entries (tool name, status, and safe summary), not
+as executable arguments. The frontend is not implemented in this repository.
+
+### Historical conversation secret cleanup
+
+New messages are redacted before persistence, and legacy messages loaded into
+Gemini history are scrubbed before model input. To proactively scrub all
+existing message rows—including rows older than the normal history window—run
+this local maintenance command from `backend/` with database access:
+
+```powershell
+python -m app.agent.history_cleanup --batch-size 500
+```
+
+The command updates only changed message content, commits each bounded batch,
+and prints aggregate counts only. It is safe to rerun after an interruption.
+Completion can be checked by rerunning it: the second run should report the
+same number of processed rows and `redacted 0`. If a batch fails, the command
+exits with an error and that batch is rolled back; rerun it after addressing
+the database error. No public cleanup endpoint is provided.
+
+### Agent checkout consent
+
+The agent follows the existing MCP checkout sequence:
+
+1. `view_cart`
+2. `preview_order`
+3. Present actual preview details
+4. Wait for a subsequent explicit approval
+5. Call `place_order` with `confirmed: true`
+
+The backend deterministically recognizes only exact whole-message approvals:
+"Yes, place my order", "Confirm order", or "Place my order". It does not trust
+Gemini to decide consent.
+
+The raw MCP confirmation ID is encrypted with Fernet and stored in
+`pending_checkouts`. Only a SHA-256 verification hash and sanitized preview JSON
+are stored separately. The raw ID is never returned by `/api/chat`, written to
+conversation history, or passed to Gemini. On explicit approval, the backend
+decrypts the ID, verifies the hash, and passes it to MCP `place_order`.
+
+The agent records an atomic, database-backed claim with a bounded lease before
+placement. A lost MCP response leaves that claim reserved until its lease
+expires. Recovery retries the same confirmation: if MCP already committed the
+order, it returns the existing owner-scoped order linked to that consumed
+confirmation; otherwise MCP revalidates the original checkout snapshot before
+creating an order. It never creates a second order for the same confirmation.
+
+Missing or invalid encryption keys, corrupted ciphertext, expired previews,
+consumed confirmations, cart/address changes, and cross-user previews are
+rejected safely.
 
 ## Commerce API
 

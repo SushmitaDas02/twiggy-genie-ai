@@ -55,3 +55,11 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    conversations: Mapped[list["Conversation"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    pending_checkouts: Mapped[list["PendingCheckout"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )

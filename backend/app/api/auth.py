@@ -17,6 +17,7 @@ from app.schemas.user import (
 )
 from app.services.auth_service import create_evaluation_user, register_user
 from app.services.confirmation_service import invalidate_user_confirmations
+from app.services.checkout_invalidation import invalidate_agent_pending_checkouts
 
 
 router = APIRouter(prefix="/api", tags=["authentication"])
@@ -89,6 +90,7 @@ def update_profile(
         setattr(user, field, value)
     if "address" in fields:
         invalidate_user_confirmations(db, user.id)
+        invalidate_agent_pending_checkouts(db, user_id=user.id)
     try:
         db.commit()
     except IntegrityError:

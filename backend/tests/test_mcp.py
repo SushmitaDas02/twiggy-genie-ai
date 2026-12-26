@@ -3,10 +3,12 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import jwt
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -21,6 +23,7 @@ from app.database import Base
 import app.models  # noqa: F401
 from app.models.dish import Dish
 from app.models.confirmation import CheckoutConfirmation
+from app.models.conversation import Conversation, PendingCheckout
 from app.models.order import Order
 from app.models.restaurant import Restaurant
 from app.models.user import User
@@ -28,7 +31,9 @@ from app.mcp_server.server import MCPMount
 from app.schemas.commerce import OrderStatus
 from app.services.errors import CommerceError
 from app.services.confirmation_service import hash_confirmation_id
+from app.agent.pending import PendingCheckoutEncryption, PendingCheckoutStore
 from app.services.cart_service import clear_cart, remove_cart_item
+from app.services.checkout_invalidation import invalidate_agent_pending_checkouts
 from app.services.order_service import transition_order_status
 
 
@@ -434,6 +439,311 @@ def test_mcp_successful_confirmed_order_placement(mcp_context):
     assert cart.structuredContent["items"] == []
 
 
+def test_mcp_recovers_persisted_order_after_lost_placement_response(
+    mcp_context,
+):
+    test_session, mount, test_app = mcp_context
+    _, token = create_user(test_session, email="lost-response@example.com")
+    _, preview = preview_cart(mount, test_app, token)
+    confirmation_id = preview.structuredContent["confirmation_id"]
+
+    async def place(session: ClientSession):
+        return await session.call_tool(
+            "place_order",
+            {"confirmation_id": confirmation_id, "confirmed": True},
+        )
+
+    run_mcp(mount, test_app, place, token=token)
+    retry_result = run_mcp(mount, test_app, place, token=token)
+
+    assert retry_result.isError is False
+    order_id = retry_result.structuredContent["id"]
+    with test_session() as db:
+        confirmation = db.scalar(
+            select(CheckoutConfirmation).where(
+                CheckoutConfirmation.confirmation_hash
+                == hash_confirmation_id(confirmation_id)
+            )
+        )
+        assert confirmation is not None
+        assert confirmation.consumed_at is not None
+        assert confirmation.order_id == order_id
+        assert db.scalar(select(func.count()).select_from(Order)) == 1
+
+
+def test_agent_claim_crash_recovers_before_mcp_placement(mcp_context):
+    test_session, mount, test_app = mcp_context
+    user, token = create_user(test_session, email="claim-crash@example.com")
+    _, preview_result = preview_cart(mount, test_app, token)
+    preview = preview_result.structuredContent
+    store = PendingCheckoutStore(
+        PendingCheckoutEncryption(Fernet.generate_key().decode("ascii")),
+        claim_lease_seconds=10,
+    )
+    conversation_id = str(uuid4())
+    with test_session() as db:
+        db.add(Conversation(id=conversation_id, user_id=user.id))
+        db.commit()
+        pending = store.create(
+            db,
+            user_id=user.id,
+            conversation_id=conversation_id,
+            confirmation_id=preview["confirmation_id"],
+            preview=preview,
+            expires_at=datetime.fromisoformat(
+                preview["expires_at"].replace("Z", "+00:00")
+            ),
+        )
+        claim = store.claim_for_placement(
+            db,
+            pending=pending,
+            user_id=user.id,
+            conversation_id=conversation_id,
+        )
+        pending_id = pending.id
+
+    with test_session() as db:
+        confirmation = db.scalar(
+            select(CheckoutConfirmation).where(
+                CheckoutConfirmation.confirmation_hash
+                == hash_confirmation_id(preview["confirmation_id"])
+            )
+        )
+        pending = db.get(PendingCheckout, pending_id)
+        assert confirmation is not None
+        assert confirmation.consumed_at is None
+        assert pending is not None
+        assert pending.claim_state == "CLAIMED"
+        assert db.scalar(select(func.count()).select_from(Order)) == 0
+        pending.claim_lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
+        recovered_claim = store.claim_for_placement(
+            db,
+            pending=pending,
+            user_id=user.id,
+            conversation_id=conversation_id,
+        )
+        assert recovered_claim.recovered is True
+        assert recovered_claim.claim_id != claim.claim_id
+
+    async def place(session: ClientSession):
+        return await session.call_tool(
+            "place_order",
+            {
+                "confirmation_id": preview["confirmation_id"],
+                "confirmed": True,
+            },
+        )
+
+    placed = run_mcp(mount, test_app, place, token=token)
+    assert placed.isError is False
+    with test_session() as db:
+        pending = db.get(PendingCheckout, pending_id)
+        assert pending is not None
+        assert store.complete_claim(
+            db,
+            pending=pending,
+            claim_id=recovered_claim.claim_id,
+            user_id=user.id,
+            conversation_id=conversation_id,
+            order_id=placed.structuredContent["id"],
+        )
+        db.refresh(pending)
+        confirmation = db.scalar(
+            select(CheckoutConfirmation).where(
+                CheckoutConfirmation.confirmation_hash
+                == hash_confirmation_id(preview["confirmation_id"])
+            )
+        )
+        assert pending.claim_state == "COMPLETED"
+        assert pending.order_id == placed.structuredContent["id"]
+        assert pending.consumed_at is not None
+        assert confirmation is not None
+        assert confirmation.consumed_at is not None
+        assert confirmation.order_id == pending.order_id
+        assert db.scalar(select(func.count()).select_from(Order)) == 1
+
+
+def test_agent_claim_recovers_mcp_commit_after_response_loss(mcp_context):
+    test_session, mount, test_app = mcp_context
+    user, token = create_user(test_session, email="claim-lost-response@example.com")
+    _, preview_result = preview_cart(mount, test_app, token)
+    preview = preview_result.structuredContent
+    store = PendingCheckoutStore(
+        PendingCheckoutEncryption(Fernet.generate_key().decode("ascii")),
+        claim_lease_seconds=10,
+    )
+    conversation_id = str(uuid4())
+    with test_session() as db:
+        db.add(Conversation(id=conversation_id, user_id=user.id))
+        db.commit()
+        pending = store.create(
+            db,
+            user_id=user.id,
+            conversation_id=conversation_id,
+            confirmation_id=preview["confirmation_id"],
+            preview=preview,
+            expires_at=datetime.fromisoformat(
+                preview["expires_at"].replace("Z", "+00:00")
+            ),
+        )
+        claim = store.claim_for_placement(
+            db,
+            pending=pending,
+            user_id=user.id,
+            conversation_id=conversation_id,
+        )
+        pending_id = pending.id
+
+    async def place(session: ClientSession):
+        return await session.call_tool(
+            "place_order",
+            {
+                "confirmation_id": preview["confirmation_id"],
+                "confirmed": True,
+            },
+        )
+
+    run_mcp(mount, test_app, place, token=token)
+    with test_session() as db:
+        confirmation = db.scalar(
+            select(CheckoutConfirmation).where(
+                CheckoutConfirmation.confirmation_hash
+                == hash_confirmation_id(preview["confirmation_id"])
+            )
+        )
+        pending = db.get(PendingCheckout, pending_id)
+        assert confirmation is not None
+        assert confirmation.consumed_at is not None
+        assert pending is not None
+        assert pending.claim_state == "CLAIMED"
+        assert pending.consumed_at is None
+        assert db.scalar(select(func.count()).select_from(Order)) == 1
+        pending.claim_lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
+        recovered_claim = store.claim_for_placement(
+            db,
+            pending=pending,
+            user_id=user.id,
+            conversation_id=conversation_id,
+        )
+        assert recovered_claim.recovered is True
+        assert recovered_claim.claim_id != claim.claim_id
+
+    reconciled = run_mcp(mount, test_app, place, token=token)
+    assert reconciled.isError is False
+    with test_session() as db:
+        pending = db.get(PendingCheckout, pending_id)
+        assert pending is not None
+        assert store.complete_claim(
+            db,
+            pending=pending,
+            claim_id=recovered_claim.claim_id,
+            user_id=user.id,
+            conversation_id=conversation_id,
+            order_id=reconciled.structuredContent["id"],
+        )
+        db.refresh(pending)
+        confirmation = db.scalar(
+            select(CheckoutConfirmation).where(
+                CheckoutConfirmation.confirmation_hash
+                == hash_confirmation_id(preview["confirmation_id"])
+            )
+        )
+        assert pending.claim_state == "COMPLETED"
+        assert pending.order_id == reconciled.structuredContent["id"]
+        assert confirmation is not None
+        assert confirmation.order_id == pending.order_id
+        assert db.scalar(select(func.count()).select_from(Order)) == 1
+
+
+def test_committed_mcp_order_is_reconciled_without_completing_invalidated_claim(
+    mcp_context,
+):
+    test_session, mount, test_app = mcp_context
+    user, token = create_user(
+        test_session,
+        email="invalidated-after-mcp-commit@example.com",
+    )
+    _, preview_result = preview_cart(mount, test_app, token)
+    preview = preview_result.structuredContent
+    store = PendingCheckoutStore(
+        PendingCheckoutEncryption(Fernet.generate_key().decode("ascii")),
+        claim_lease_seconds=10,
+    )
+    conversation_id = str(uuid4())
+    with test_session() as db:
+        db.add(Conversation(id=conversation_id, user_id=user.id))
+        db.commit()
+        pending = store.create(
+            db,
+            user_id=user.id,
+            conversation_id=conversation_id,
+            confirmation_id=preview["confirmation_id"],
+            preview=preview,
+            expires_at=datetime.fromisoformat(
+                preview["expires_at"].replace("Z", "+00:00")
+            ),
+        )
+        claim = store.claim_for_placement(
+            db,
+            pending=pending,
+            user_id=user.id,
+            conversation_id=conversation_id,
+        )
+        pending_id = pending.id
+
+    async def place(session: ClientSession):
+        return await session.call_tool(
+            "place_order",
+            {
+                "confirmation_id": preview["confirmation_id"],
+                "confirmed": True,
+            },
+        )
+
+    committed = run_mcp(mount, test_app, place, token=token)
+    assert committed.isError is False
+    with test_session() as db:
+        invalidate_agent_pending_checkouts(db, user_id=user.id)
+        db.commit()
+        pending = db.get(PendingCheckout, pending_id)
+        assert pending is not None
+        assert pending.claim_state == "INVALIDATED"
+        invalidated_at = pending.invalidated_at
+
+    reconciled = run_mcp(mount, test_app, place, token=token)
+    assert reconciled.isError is False
+    assert reconciled.structuredContent["id"] == committed.structuredContent["id"]
+    with test_session() as db:
+        pending = db.get(PendingCheckout, pending_id)
+        assert pending is not None
+        completion = store.complete_claim(
+            db,
+            pending=pending,
+            claim_id=claim.claim_id,
+            user_id=user.id,
+            conversation_id=conversation_id,
+            order_id=reconciled.structuredContent["id"],
+        )
+        db.refresh(pending)
+        confirmation = db.scalar(
+            select(CheckoutConfirmation).where(
+                CheckoutConfirmation.confirmation_hash
+                == hash_confirmation_id(preview["confirmation_id"])
+            )
+        )
+        assert completion is False
+        assert pending.claim_state == "INVALIDATED"
+        assert pending.invalidated_at == invalidated_at
+        assert pending.completed_at is None
+        assert pending.order_id is None
+        assert confirmation is not None
+        assert confirmation.consumed_at is not None
+        assert confirmation.order_id == committed.structuredContent["id"]
+        assert db.scalar(select(func.count()).select_from(Order)) == 1
+
+
 @pytest.mark.parametrize("confirmed", [None, False])
 def test_mcp_place_order_requires_explicit_confirmation(
     mcp_context,
@@ -510,7 +820,10 @@ def test_mcp_confirmation_ownership_invalid_id_expiry_and_reuse(mcp_context):
     first = place_with(owner_token, fresh_id)
     replay = place_with(owner_token, fresh_id)
     assert first.isError is False
-    assert replay.isError is True
+    assert replay.isError is False
+    assert replay.structuredContent["id"] == first.structuredContent["id"]
+    with test_session() as db:
+        assert db.scalar(select(func.count()).select_from(Order)) == 1
 
 
 def test_mcp_cart_and_checkout_changes_invalidate_confirmation(mcp_context):
@@ -858,7 +1171,11 @@ def test_mcp_concurrent_confirmation_attempts_create_one_order(mcp_context):
                                     )
 
     first, second = asyncio.run(concurrent_place())
-    assert sum(not result.isError for result in (first, second)) == 1
+    assert all(not result.isError for result in (first, second))
+    assert (
+        first.structuredContent["id"]
+        == second.structuredContent["id"]
+    )
 
     with test_session() as db:
         assert db.scalar(select(func.count()).select_from(Order)) == 1

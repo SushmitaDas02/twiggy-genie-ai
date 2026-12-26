@@ -99,6 +99,118 @@ def ensure_sqlite_commerce_schema(target_engine=engine) -> None:
             connection.commit()
 
 
+def ensure_agent_schema(target_engine=engine) -> None:
+    if not str(target_engine.url).startswith("sqlite"):
+        return
+
+    with target_engine.connect() as connection:
+        rows = connection.exec_driver_sql(
+            'PRAGMA table_info("pending_checkouts")'
+        ).fetchall()
+        if not rows:
+            return
+        columns = {row[1] for row in rows}
+        is_legacy = (
+            "confirmation_id" in columns
+            or "encrypted_confirmation_id" not in columns
+            or "confirmation_hash" not in columns
+        )
+        if not is_legacy:
+            return
+
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        connection.commit()
+        try:
+            with connection.begin():
+                connection.exec_driver_sql(
+                    'DROP TABLE IF EXISTS "pending_checkouts"'
+                )
+                Base.metadata.create_all(bind=connection)
+        finally:
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            connection.commit()
+
+
+def ensure_pending_claim_schema(target_engine=engine) -> None:
+    """Add durable agent-claim fields without recreating pending-checkout rows."""
+    with target_engine.begin() as connection:
+        if connection.dialect.name == "sqlite":
+            rows = connection.exec_driver_sql(
+                'PRAGMA table_info("pending_checkouts")'
+            ).fetchall()
+            if not rows:
+                return
+            columns = {row[1] for row in rows}
+            additions = {
+                "claim_state": (
+                    "VARCHAR(16) NOT NULL DEFAULT 'ACTIVE'"
+                ),
+                "claim_id": "VARCHAR(36)",
+                "claimed_at": "DATETIME",
+                "claim_lease_expires_at": "DATETIME",
+                "completed_at": "DATETIME",
+                "order_id": "VARCHAR(36)",
+            }
+            for name, definition in additions.items():
+                if name not in columns:
+                    connection.exec_driver_sql(
+                        f'ALTER TABLE "pending_checkouts" '
+                        f'ADD COLUMN "{name}" {definition}'
+                    )
+            connection.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "ix_pending_checkouts_claim_id "
+                'ON "pending_checkouts" (claim_id)'
+            )
+        elif connection.dialect.name == "postgresql":
+            additions = {
+                "claim_state": "VARCHAR(16) NOT NULL DEFAULT 'ACTIVE'",
+                "claim_id": "VARCHAR(36)",
+                "claimed_at": "TIMESTAMP WITH TIME ZONE",
+                "claim_lease_expires_at": "TIMESTAMP WITH TIME ZONE",
+                "completed_at": "TIMESTAMP WITH TIME ZONE",
+                "order_id": "VARCHAR(36)",
+            }
+            for name, definition in additions.items():
+                connection.exec_driver_sql(
+                    "ALTER TABLE pending_checkouts "
+                    f"ADD COLUMN IF NOT EXISTS {name} {definition}"
+                )
+            connection.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "ix_pending_checkouts_claim_id "
+                "ON pending_checkouts (claim_id)"
+            )
+        else:
+            return
+
+        connection.exec_driver_sql(
+            """
+            UPDATE pending_checkouts
+            SET claim_state = 'CLAIMED',
+                claim_id = 'legacy-claim-' || CAST(id AS VARCHAR),
+                claimed_at = consumed_at,
+                claim_lease_expires_at = consumed_at,
+                consumed_at = NULL
+            WHERE claim_id IS NULL
+              AND consumed_at IS NOT NULL
+              AND order_id IS NULL
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            UPDATE pending_checkouts
+            SET claim_state = CASE
+                WHEN consumed_at IS NOT NULL AND order_id IS NOT NULL
+                    THEN 'COMPLETED'
+                WHEN invalidated_at IS NOT NULL THEN 'INVALIDATED'
+                ELSE 'ACTIVE'
+            END
+            WHERE claim_id IS NULL
+            """
+        )
+
+
 def get_db() -> Iterator[Session]:
     with SessionLocal() as session:
         yield session

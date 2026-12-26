@@ -17,6 +17,7 @@ from app.schemas.commerce import (
 )
 from app.services.errors import CommerceError
 from app.services.order_service import place_order as place_order_service
+from app.services.order_service import get_order
 from app.services.order_service import preview_order
 
 
@@ -66,6 +67,21 @@ def _load_user(db: Session, user_id: str) -> User:
     if user is None or not user.is_active:
         raise CommerceError(401, "Authentication required")
     return user
+
+
+def _existing_order_for_consumed_confirmation(
+    db: Session,
+    *,
+    confirmation: CheckoutConfirmation,
+    user_id: str,
+) -> OrderRead:
+    if confirmation.order_id is None:
+        raise CommerceError(409, "Confirmation result is unavailable")
+    return get_order(
+        db,
+        user_id=user_id,
+        order_id=confirmation.order_id,
+    )
 
 
 def invalidate_user_confirmations(db: Session, user_id: str) -> None:
@@ -143,7 +159,11 @@ def consume_checkout_confirmation(
     if confirmation is None or confirmation.user_id != user_id:
         raise CommerceError(404, "Confirmation not found")
     if confirmation.consumed_at is not None:
-        raise CommerceError(409, "Confirmation has already been consumed")
+        return _existing_order_for_consumed_confirmation(
+            db,
+            confirmation=confirmation,
+            user_id=user_id,
+        )
     if confirmation.invalidated_at is not None:
         raise CommerceError(409, "Confirmation is no longer valid")
     if _as_utc(confirmation.expires_at) <= now:
@@ -165,7 +185,12 @@ def consume_checkout_confirmation(
         if confirmation is None:
             raise CommerceError(404, "Confirmation not found")
         if confirmation.consumed_at is not None:
-            raise CommerceError(409, "Confirmation has already been consumed")
+            db.rollback()
+            return _existing_order_for_consumed_confirmation(
+                db,
+                confirmation=confirmation,
+                user_id=user_id,
+            )
         if confirmation.invalidated_at is not None:
             raise CommerceError(409, "Confirmation is no longer valid")
         if _as_utc(confirmation.expires_at) <= datetime.now(UTC):
@@ -204,6 +229,22 @@ def consume_checkout_confirmation(
         )
         if result.rowcount != 1:
             db.rollback()
+            reconciled = db.scalar(
+                select(CheckoutConfirmation).where(
+                    CheckoutConfirmation.confirmation_hash
+                    == confirmation_hash
+                )
+            )
+            if (
+                reconciled is not None
+                and reconciled.user_id == user_id
+                and reconciled.consumed_at is not None
+            ):
+                return _existing_order_for_consumed_confirmation(
+                    db,
+                    confirmation=reconciled,
+                    user_id=user_id,
+                )
             raise CommerceError(
                 409,
                 "Confirmation has already been consumed",

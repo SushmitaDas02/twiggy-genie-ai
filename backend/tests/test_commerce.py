@@ -1,7 +1,9 @@
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import IntegrityError
@@ -16,9 +18,11 @@ from app.models.dish import Dish
 from app.models.cart import Cart
 from app.models.order import Order, OrderItem
 from app.models.restaurant import Restaurant
+from app.models.conversation import Conversation, PendingCheckout
 from app.schemas.commerce import OrderStatus
 from app.services.errors import CommerceError
 from app.services.order_service import transition_order_status
+from app.agent.pending import PendingCheckoutEncryption, PendingCheckoutStore
 
 
 DATASET_DIR = Path(__file__).resolve().parents[2] / "dataset"
@@ -247,6 +251,141 @@ def test_cart_ownership_is_isolated(client: TestClient):
 
     assert response.status_code == 200
     assert response.json()["items"] == []
+
+
+def test_rest_cart_mutation_invalidates_agent_pending(client: TestClient):
+    user = create_user(client, "pending-cart@example.com")
+    token = user["access_token"]
+    headers = auth_header(token)
+
+    with fastapi_app.state.test_session() as db:
+        db.add(
+            Conversation(
+                id="conversation-id",
+                user_id=user["user"]["id"],
+            )
+        )
+        db.commit()
+        store = PendingCheckoutStore(
+            PendingCheckoutEncryption(Fernet.generate_key().decode("ascii"))
+        )
+        pending = store.create(
+            db,
+            user_id=user["user"]["id"],
+            conversation_id="conversation-id",
+            confirmation_id="raw-confirmation",
+            preview={
+                "restaurant_id": "R001",
+                "delivery_address": "123 Test Street",
+                "items": [],
+                "item_subtotal": 0,
+                "delivery_fee": 0,
+                "final_total": 0,
+            },
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+        store.claim_for_placement(
+            db,
+            pending=pending,
+            user_id=user["user"]["id"],
+            conversation_id="conversation-id",
+        )
+        pending_id = pending.id
+
+    mutation = client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={"dish_id": "D0001", "quantity": 1},
+    )
+    assert mutation.status_code == 200
+
+    with fastapi_app.state.test_session() as db:
+        pending = db.get(PendingCheckout, pending_id)
+        assert pending is not None
+        assert pending.invalidated_at is not None
+        assert pending.claim_state == "INVALIDATED"
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["quantity", "remove", "clear", "address"],
+)
+def test_rest_cart_and_address_changes_invalidate_agent_pending(
+    client: TestClient,
+    operation: str,
+):
+    user = create_user(client, f"pending-{operation}@example.com")
+    token = user["access_token"]
+    headers = auth_header(token)
+    if operation in {"quantity", "remove", "clear"}:
+        assert client.post(
+            "/api/cart/items",
+            headers=headers,
+            json={"dish_id": "D0001", "quantity": 1},
+        ).status_code == 200
+
+    conversation_id = f"conversation-{operation}"
+    with fastapi_app.state.test_session() as db:
+        db.add(
+            Conversation(
+                id=conversation_id,
+                user_id=user["user"]["id"],
+            )
+        )
+        db.commit()
+        store = PendingCheckoutStore(
+            PendingCheckoutEncryption(Fernet.generate_key().decode("ascii"))
+        )
+        pending = store.create(
+            db,
+            user_id=user["user"]["id"],
+            conversation_id=conversation_id,
+            confirmation_id=f"raw-{operation}",
+            preview={
+                "restaurant_id": "R001",
+                "delivery_address": "123 Test Street",
+                "items": [],
+                "item_subtotal": 0,
+                "delivery_fee": 0,
+                "final_total": 0,
+            },
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+        store.claim_for_placement(
+            db,
+            pending=pending,
+            user_id=user["user"]["id"],
+            conversation_id=conversation_id,
+        )
+        pending_id = pending.id
+
+    if operation == "quantity":
+        response = client.patch(
+            "/api/cart/items/D0001",
+            headers=headers,
+            json={"quantity": 2},
+        )
+    elif operation == "remove":
+        response = client.delete(
+            "/api/cart/items/D0001",
+            headers=headers,
+        )
+    elif operation == "clear":
+        response = client.delete("/api/cart", headers=headers)
+    else:
+        response = client.put(
+            "/api/auth/me",
+            headers=headers,
+            json={"address": "Changed address"},
+        )
+
+    assert response.status_code == 200
+    with fastapi_app.state.test_session() as db:
+        pending = db.get(PendingCheckout, pending_id)
+        assert pending is not None
+        db.refresh(pending)
+        assert pending.invalidated_at is not None
+        assert pending.claim_state == "INVALIDATED"
 
 
 def test_empty_cart_preview_is_rejected(client: TestClient):

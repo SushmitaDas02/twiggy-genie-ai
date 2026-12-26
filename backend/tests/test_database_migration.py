@@ -1,7 +1,12 @@
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from app.database import Base, ensure_sqlite_commerce_schema
+from app.database import (
+    Base,
+    ensure_agent_schema,
+    ensure_pending_claim_schema,
+    ensure_sqlite_commerce_schema,
+)
 import app.models  # noqa: F401
 from app.models.dish import Dish
 from app.models.restaurant import Restaurant
@@ -119,8 +124,10 @@ def test_fresh_database_initialization_works(tmp_path):
     )
 
     ensure_sqlite_commerce_schema(engine)
+    ensure_agent_schema(engine)
     Base.metadata.create_all(engine)
     ensure_sqlite_commerce_schema(engine)
+    ensure_agent_schema(engine)
     Base.metadata.create_all(engine)
 
     with engine.connect() as connection:
@@ -151,8 +158,10 @@ def test_repeated_startup_is_idempotent(tmp_path):
     create_legacy_commerce_tables(engine)
 
     ensure_sqlite_commerce_schema(engine)
+    ensure_agent_schema(engine)
     Base.metadata.create_all(engine)
     ensure_sqlite_commerce_schema(engine)
+    ensure_agent_schema(engine)
     Base.metadata.create_all(engine)
 
     with engine.connect() as connection:
@@ -336,3 +345,144 @@ def test_existing_core_dataset_rows_survive_empty_migration(tmp_path):
         assert db.scalar(select(User).where(User.id == "preserve-user"))
         assert db.scalar(select(Restaurant).where(Restaurant.id == "R999"))
         assert db.scalar(select(Dish).where(Dish.id == "D9999"))
+
+
+def test_legacy_plaintext_pending_confirmations_are_invalidated(tmp_path):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'legacy-pending.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE pending_checkouts (
+                id INTEGER PRIMARY KEY,
+                conversation_id VARCHAR(36) NOT NULL,
+                user_id VARCHAR(36) NOT NULL,
+                confirmation_id VARCHAR(128) NOT NULL,
+                preview_json JSON NOT NULL,
+                expires_at DATETIME NOT NULL,
+                created_at DATETIME NOT NULL
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            INSERT INTO pending_checkouts (
+                conversation_id, user_id, confirmation_id, preview_json,
+                expires_at, created_at
+            ) VALUES (
+                'conversation', 'user', 'plaintext-confirmation', '{}',
+                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+    ensure_agent_schema(engine)
+    Base.metadata.create_all(engine)
+
+    with engine.connect() as connection:
+        columns = {
+            row[1]
+            for row in connection.exec_driver_sql(
+                "PRAGMA table_info(pending_checkouts)"
+            ).fetchall()
+        }
+        row_count = connection.exec_driver_sql(
+            "SELECT COUNT(*) FROM pending_checkouts"
+        ).scalar_one()
+
+    assert "confirmation_id" not in columns
+    assert "encrypted_confirmation_id" in columns
+    assert "confirmation_hash" in columns
+    assert row_count == 0
+
+
+def test_pending_claim_migration_is_additive_idempotent_and_preserves_rows(
+    tmp_path,
+):
+    engine = create_engine(f"sqlite:///{tmp_path / 'pending-claims.db'}")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE pending_checkouts (
+                id INTEGER PRIMARY KEY,
+                conversation_id VARCHAR(36) NOT NULL,
+                user_id VARCHAR(36) NOT NULL,
+                encrypted_confirmation_id VARCHAR NOT NULL,
+                confirmation_hash VARCHAR(64) NOT NULL,
+                preview_json JSON NOT NULL,
+                created_at DATETIME NOT NULL,
+                expires_at DATETIME NOT NULL,
+                consumed_at DATETIME,
+                invalidated_at DATETIME
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            INSERT INTO pending_checkouts (
+                id, conversation_id, user_id, encrypted_confirmation_id,
+                confirmation_hash, preview_json, created_at, expires_at
+            ) VALUES (
+                41, 'conversation-41', 'user-41', 'fernet-ciphertext',
+                'hash-41', '{}', CURRENT_TIMESTAMP, '2099-01-01'
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            INSERT INTO pending_checkouts (
+                id, conversation_id, user_id, encrypted_confirmation_id,
+                confirmation_hash, preview_json, created_at, expires_at,
+                consumed_at
+            ) VALUES (
+                42, 'conversation-42', 'user-42', 'legacy-ciphertext',
+                'hash-42', '{}', CURRENT_TIMESTAMP, '2099-01-01',
+                CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+    ensure_pending_claim_schema(engine)
+    ensure_pending_claim_schema(engine)
+    with engine.connect() as connection:
+        row = connection.exec_driver_sql(
+            """
+            SELECT id, encrypted_confirmation_id, confirmation_hash,
+                   claim_state, claim_id
+            FROM pending_checkouts WHERE id = 41
+            """
+        ).one()
+        recovered_legacy = connection.exec_driver_sql(
+            """
+            SELECT encrypted_confirmation_id, confirmation_hash, claim_state,
+                   claim_id, claimed_at, claim_lease_expires_at, consumed_at
+            FROM pending_checkouts WHERE id = 42
+            """
+        ).one()
+        columns = {
+            result[1]
+            for result in connection.exec_driver_sql(
+                "PRAGMA table_info(pending_checkouts)"
+            ).fetchall()
+        }
+
+    assert row == (41, "fernet-ciphertext", "hash-41", "ACTIVE", None)
+    assert recovered_legacy[:4] == (
+        "legacy-ciphertext",
+        "hash-42",
+        "CLAIMED",
+        "legacy-claim-42",
+    )
+    assert recovered_legacy[4] is not None
+    assert recovered_legacy[5] == recovered_legacy[4]
+    assert recovered_legacy[6] is None
+    assert {
+        "claim_id",
+        "claimed_at",
+        "claim_lease_expires_at",
+        "completed_at",
+        "order_id",
+    }.issubset(columns)
+    engine.dispose()

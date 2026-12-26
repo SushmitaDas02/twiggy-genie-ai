@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from app.models.cart import Cart, CartItem
 from app.models.dish import Dish
 from app.schemas.commerce import CartItemRead, CartRead, ClearCartResponse
+from app.services.checkout_invalidation import invalidate_agent_pending_checkouts
 from app.services.confirmation_service import invalidate_user_confirmations
 from app.services.errors import CommerceError
 
@@ -119,6 +120,7 @@ def add_to_cart(
     else:
         item.quantity += quantity
     invalidate_user_confirmations(db, user_id)
+    invalidate_agent_pending_checkouts(db, user_id=user_id)
     _commit(db)
 
     updated = _load_cart(db, user_id)
@@ -151,6 +153,7 @@ def update_cart_item(
 
     item.quantity = quantity
     invalidate_user_confirmations(db, user_id)
+    invalidate_agent_pending_checkouts(db, user_id=user_id)
     _commit(db)
     updated = _load_cart(db, user_id)
     if updated is None:
@@ -187,6 +190,7 @@ def remove_cart_item(
         if cart is not None:
             cart.restaurant_id = None
     invalidate_user_confirmations(db, user_id)
+    invalidate_agent_pending_checkouts(db, user_id=user_id)
     _commit(db)
 
     updated = _load_cart(db, user_id)
@@ -204,5 +208,6 @@ def clear_cart(db: Session, *, user_id: str) -> ClearCartResponse:
         db.delete(item)
     cart.restaurant_id = None
     invalidate_user_confirmations(db, user_id)
+    invalidate_agent_pending_checkouts(db, user_id=user_id)
     _commit(db)
     return ClearCartResponse()
