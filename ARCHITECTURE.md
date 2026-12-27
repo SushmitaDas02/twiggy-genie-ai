@@ -1,326 +1,413 @@
 # Twiggy Genie Architecture
 
-## Architecture diagram
+## System diagram
 
 ```text
-React Frontend (`frontend/`)
-     |
-     v
-FastAPI Commerce API <---- Gemini Genie Agent
-     |                           |
-     |                           v
-     +----------------------> MCP tool handlers
-                                    |
-                                    v
-                              Commerce services
-                                    |
-                                    v
-                          SQLAlchemy / SQLite or PostgreSQL
+React/Vite frontend
+       |
+       | HTTP/JSON, SSE, bearer JWT
+       v
+FastAPI application
+       |
+       +--> Commerce API
+       |      auth, restaurants, menus, carts, checkout, orders
+       |
+       +--> Gemini conversation service
+       |      prompt, history, tool orchestration
+       |
+       +--> MCP Streamable HTTP endpoint at /mcp/
+              search, menu, cart, checkout, order tools
+                    |
+                    v
+              Shared commerce services
+                    |
+                    v
+          SQLAlchemy / SQLite or PostgreSQL
 ```
+
+The frontend and backend are separate deployables. FastAPI and MCP remain in
+one backend process. The agent does not implement separate ordering logic; it
+calls the same MCP tools used by external MCP clients.
 
 ## Component responsibilities
 
-- `frontend/`: upgraded React/Vite application for authentication and profile
-  preferences, restaurant/menu browsing, cart and checkout, order history and
-  live status, and Genie streaming chat.
-- `backend/app/api`: authenticated HTTP endpoints.
-- `backend/app/services`: shared commerce business rules and transactions.
-- `backend/app/models`: SQLAlchemy persistence.
-- `backend/app/schemas`: Pydantic API contracts.
-- `backend/app/agent`: Gemini conversation and MCP tool orchestration.
-- `backend/app/mcp_server`: MCP tools and streamable HTTP transport.
-- `backend/app/services/delivery_service.py`: city coordinate defaults, ETA, and
-  store-hours rules.
-- `backend/app/services/profile_guardrails.py`: deterministic diet/allergen checks.
-- `backend/app/services/content_sanitizer.py`: sanitizes untrusted menu/restaurant
-  strings before MCP tool output.
+### Frontend
 
-## Walkthrough & design decisions
+`frontend/` contains:
 
-### Why `confirmation_id` is deterministic backend state
+- Authentication and profile UI
+- Restaurant and menu discovery
+- Cart and checkout UI
+- Order history, status, and SSE tracking
+- Genie streaming chat
+- Browser voice input/output
+- Shared API and token handling
 
-The model does not invent or validate order authorization. The commerce service
-generates the confirmation ID when it creates a checkout preview, stores only its
-hash, and binds the record to the authenticated user, cart and cart version,
-restaurant, exact checkout snapshot, totals, delivery address, and expiration.
-High-value acknowledgment is stored against that same confirmation. Placement
-revalidates the current profile and checkout snapshot, requires explicit approval,
-and atomically consumes the confirmation in the order transaction; replay is
-rejected. The chat agent keeps the raw ID out of its conversation preview. This
-means prompt text or an LLM hallucination alone cannot place an order: the backend
-still requires the valid, unexpired, user-owned confirmation, any required
-high-value acknowledgment, and an explicit approval action.
+The frontend does not calculate dietary compatibility, confirmation validity,
+or order totals. It displays backend-calculated values and errors.
 
-### How the agent decides to ask or act
+### Backend API
 
-When the requested dish, quantity, or cart operation is ambiguous, Genie asks a
-clarifying question without mutating the cart. For an actionable request, it finds
-a profile-compatible option, stages the requested item and quantity, and returns a
-real checkout preview using `stage_order_preview` for one dish or cart mutation
-plus `preview_order` for multi-dish/existing-cart flows. It then waits for explicit
-approval before placement. If the requested dish conflicts with saved diet or
-allergens, it refuses that dish and offers compatible alternatives instead of
-adding it. The same deterministic profile, restaurant-hours, and confirmation
-checks run independently of the model's decision.
+`backend/app/api/` contains HTTP routes:
 
-### Evaluation failure and the changes behind lower tool counts
+- Authentication and evaluation tokens
+- Restaurant/menu discovery
+- Cart mutations
+- Checkout preview and placement
+- Order history, status, events, and cancellation
+- Genie chat and chat streaming
 
-Early evaluation cases exposed a discovery gap: `search_restaurants` did not
-reliably surface dish-level matches, descriptive adjectives and zero-match
-fallbacks were not handled as search constraints, and the agent could spend extra
-turns calling `get_menu` to recover candidates. Search now returns
-`matching_dishes`, profile-compatible `top_compatible_dishes`, and constrained
-`fallback_restaurants`; it interprets supported spice adjectives and applies
-price/ETA constraints to fallback candidates. `stage_order_preview` combines
-adding one selected dish with checkout preview while retaining all service
-guardrails. The latest recorded report shows an average of **1.45 tool calls per
-case**. Its cases 10 and 12 expose refusal-language matching gaps, and case 40
-exposes an unavailable-requested-dish mention being mistaken for a recommendation;
-the evaluator updates and exact-response tests address those false negatives.
+### Commerce services
 
-## Gemini agent architecture
+`backend/app/services/` contains shared business rules:
 
-`POST /api/chat` resolves the authenticated user and bearer token, creates or
-loads a user-owned conversation, and delegates reasoning to Gemini. Gemini only
-receives MCP-discovered function declarations and may call only the allowlisted
-MCP tools. The MCP client forwards the current user's bearer token and closes each
-Streamable HTTP session after use.
+- Cart operations
+- Diet/allergen/Jain guardrails
+- Checkout preview and confirmation
+- Order placement and lifecycle
+- Delivery ETA and store-hour rules
+- Usual-order suggestions
+- Content sanitization
 
-Conversation messages and pending checkout previews are stored in SQLAlchemy
-tables. Pending checkout state is bound to both user and conversation, stores a
-confirmation ID hash, and contains the preview snapshot and expiry. A pending
-preview is only placed after deterministic backend approval detection and a direct
-MCP `place_order` call with `confirmed=true`. High-value previews require a separate
-acknowledgment turn before the final approval turn. Cart or address changes
-invalidate the existing pending preview, and the secure commerce confirmation
-remains the final authority.
+### Agent
 
-## Database schema
+`backend/app/agent/` contains:
 
-Phase 1 defines:
+- Gemini request and streaming clients
+- Conversation persistence
+- MCP tool discovery and execution
+- Tool trace and usage metadata
+- Deterministic approval detection
+- Pending checkout state
 
-- `restaurants`: official restaurant fields and one-to-many dishes.
-- `dishes`: official dish fields, JSON allergen list, restaurant foreign key.
+### MCP server
 
-`users` stores a UUID id, normalized unique email, Argon2id password hash,
-address/city, diet, JSON allergens, default budget, active state, and UTC
-creation/update timestamps. Nullable latitude/longitude default from supported
-city centers and can be supplied explicitly. Diet and positive-budget checks are enforced at the
-database layer. Email is unique/indexed, and city/diet are indexed for profile
-and future discovery queries.
+`backend/app/mcp_server/` exposes typed MCP tools over Streamable HTTP.
+Authentication resolves the active user from the JWT subject. Tool handlers
+never accept a client-supplied user ID.
 
-Phase 3 adds:
+### Persistence
 
-- `carts` and `cart_items`: one cart per user, positive quantities, and unique dish lines.
-- `orders` and `order_items`: owner and restaurant relationships, immutable item price snapshots,
-  delivery totals, ETA snapshots, timestamps, and lifecycle status constraints.
-- `order_status_history`: timestamped lifecycle stages for live tracking and audit.
-- `checkout_confirmations`: expiring, one-use snapshots that bind checkout approval
-  and any high-value acknowledgment to the user's cart and profile budget.
+`backend/app/models/` contains SQLAlchemy models.
 
-## API communication
+`backend/app/database.py` creates the engine/session factory and applies
+schema compatibility migrations.
 
-The `frontend/` React/Vite client calls FastAPI over HTTP/JSON. Its Genie page
-consumes `/api/chat/stream`, displays tool activity and checkout previews, and
-offers browser-native speech input/output controls. Cart and checkout use the
-backend's single-restaurant cart and explicit high-value acknowledgment flows.
-Order details consume authenticated SSE with status-polling fallback. Genie and
-external MCP clients call the same commerce services through MCP tool handlers.
+## Request flows
 
-## ETA, store hours, and tracking
+### Authentication
 
-The delivery service calculates `eta_minutes` from dish preparation minutes,
-Haversine distance between the restaurant and the user's saved coordinates (or
-the city center), a travel rate of 3 minutes per kilometer, and a 10-minute base
-delivery buffer. For a dish, ETA is prep time plus the rounded-up travel estimate.
-Restaurant search supports `max_eta` and returns the ETA from the same calculation
-for REST and MCP. Order ETA uses the longest estimate among selected dishes.
-Restaurant acceptance requires both `is_open` and a current time within
-`open_hours`; overnight ranges are supported. The evaluation clock is simulated
-at **13:00 IST** by default (`STORE_SIMULATED_TIME`), so closed/open behavior is
-deterministic; `real` selects the live India clock.
+1. Signup normalizes email and profile fields.
+2. Passwords are hashed with Argon2id.
+3. Login verifies the password and active-user state.
+4. JWT access tokens contain `sub`, `iat`, `exp`, and `type="access"`.
+5. Auth dependencies verify signature, expiry, token type, and active user.
 
-Order reads advance the simulator deterministically from `created_at`, moving one
-stage every 15 seconds through `PLACED -> ACCEPTED -> PREPARING ->
-OUT_FOR_DELIVERY -> DELIVERED` and recording every elapsed stage in
-`order_status_history`. The authenticated `/api/orders/{id}/events` endpoint emits
-the complete order and stage history as SSE; the React tracking card merges each
-event with its current full order object and keeps status polling as a fallback.
+`POST /api/eval/token` creates a fresh synthetic user and returns a normal
+access token in `{"token":"..."}`.
 
-Checkout revalidates every cart dish against current availability and the
-authenticated user's current diet and allergen profile; adding or editing a cart
-also checks that the restaurant is accepting orders. Order confirmation repeats
-the checkout validation so profile, menu, or cart changes cannot rely on stale
-preview data.
+### Restaurant discovery
 
-## Chat streaming, usage, and preference memory
+1. The frontend calls `GET /api/restaurants`.
+2. SQLAlchemy applies search, city, cuisine, rating, vegetarian, price, and
+   ETA filters.
+3. The service calculates ETA from dish preparation time and distance.
+4. The response includes restaurant availability and ETA.
 
-`POST /api/chat/stream` emits text deltas plus structured `tool_call` and
-`tool_result` events; the UI shows a collapsible trace. The chat prompt receives
-an India-local meal-period context and the `get_usual_orders` MCP tool may offer a
-current-menu item compatible with the user's saved diet and allergens. The
-frontend adds browser-native Web Speech API input/output controls where available.
+Restaurant search uses a bulk dish query for ETA calculation to avoid one dish
+query per restaurant.
 
-When `X-Eval-Trace: true` is supplied to the non-streaming chat endpoint, the API
-returns tool trace and Gemini `usage_metadata` counters. The evaluation runner
-records prompt/candidate/total tokens and estimates USD from configurable per-
-million-token rates. Its default estimate is intentionally conservative
-($1 input / $5 output per million), and is an estimate rather than a billing
-statement; calls without returned usage metadata cannot be included in the cost.
+### Cart mutation
 
-## Connecting external MCP clients
+1. The authenticated user resolves from the JWT.
+2. The current profile is loaded from the database.
+3. The requested dish is validated against diet, allergens, Jain compatibility,
+   availability, and restaurant status.
+4. The cart is locked or transactionally updated.
+5. Checkout confirmations are invalidated after cart changes.
 
-Run the API and configure Claude Desktop/Claude clients, Cursor, or MCP Inspector
-to use Streamable HTTP at `http://127.0.0.1:8000/mcp/` with
-`Authorization: Bearer <JWT_ACCESS_TOKEN>`. Get a token from signup/login or
-`POST /api/eval/token`. For Cursor configurations that support HTTP MCP entries,
-provide the endpoint URL and Authorization header in the client MCP settings.
-Do not commit production tokens.
+The current cart is one cart per user and the service enforces a single
+restaurant for all cart items.
 
-## MCP tool flow
+### Checkout and placement
 
-The official MCP Python SDK exposes a Streamable HTTP ASGI application mounted by
-FastAPI at `/mcp/`. Its `TokenVerifier` decodes the existing JWT, verifies expiry
-and token type, and resolves an active user from the database. The SDK stores the
-authenticated access-token context per request; protected tool handlers resolve
-the user ID only from that context and never accept it as a tool argument.
+1. `POST /api/orders/preview` validates the current cart and profile.
+2. The service creates a database-backed checkout confirmation.
+3. The raw confirmation ID is returned once.
+4. The database stores a hash, owner, cart snapshot, totals, address, expiry,
+   and approval state.
+5. A high-value preview requires separate acknowledgment when the total exceeds
+   ₹2,000 or the saved budget.
+6. `POST /api/orders` requires the confirmation ID and explicit
+   `confirmed=true`.
+7. Placement revalidates the current cart/profile and consumes the confirmation
+   atomically with order creation.
 
-The MCP session manager is started by the FastAPI application lifespan. Every tool
-has a Pydantic input contract and typed output model; tool handlers open independent
-SQLAlchemy sessions and reuse the commerce service for cart mutations and reads.
-Restaurant/dish descriptions and names are sanitized as untrusted content, and
-menu/search results expose saved-profile compatibility flags.
+The backend is the final authority. Prompt text or model output cannot authorize
+placement without a valid, owned, unexpired confirmation and required approval.
 
-Implemented MCP tools are:
+### Genie conversation
 
-- `search_restaurants`
-- `get_menu`
-- `add_to_cart`
-- `update_cart_item`
-- `remove_cart_item`
-- `clear_cart`
-- `view_cart`
-- `preview_order`
-- `stage_order_preview`
-- `acknowledge_high_value_order`
-- `place_order`
-- `list_orders`
-- `track_order`
-- `cancel_order`
-- `get_usual_orders`
+1. The API resolves the authenticated user and bearer token.
+2. Gemini receives MCP-discovered function declarations.
+3. The agent calls MCP tools through the authenticated MCP client.
+4. Tool results are sanitized and returned to Gemini as function responses.
+5. The service persists user/assistant messages and pending preview state.
+6. The backend deterministically recognizes explicit approval and high-value
+   acknowledgment.
+7. Placement uses the same MCP `place_order` tool as external clients.
 
-These are **15 typed tools**. Inputs are validated by the MCP/Pydantic tool
-definitions; outputs use typed Pydantic schemas with extra fields forbidden.
-`stage_order_preview` is the composite single-dish path and delegates to the same
-cart-add and checkout-preview service functions as the separate tools.
+### Order lifecycle
 
-`preview_order` creates a database-backed checkout confirmation containing a
-hashed confirmation ID, owner, cart version, restaurant, exact snapshot, totals,
-delivery address, creation time, and expiry. The cart and confirmation are
-versioned and snapshot-hashed. Cart mutations invalidate outstanding confirmations.
-Profile address changes invalidate outstanding confirmations. Placement rechecks
-the full current checkout and re-locks or writes-locks the cart, so stale previews
-cannot race past cart changes.
+The lifecycle is:
 
-When a checkout total exceeds ₹2,000 or the user's saved budget, the preview
-contains a warning and requires a separate acknowledgment recorded against that
-confirmation. The order still requires a later explicit approval. Both steps
-revalidate the preview and the current budget; a stale preview cannot reuse an
-acknowledgment.
+```text
+PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED
+```
 
-Order placement and confirmation consumption occur in one SQLAlchemy transaction.
-An atomic conditional update consumes the confirmation only after the order and
-items are created; replay attempts fail because `consumed_at` is set. If any
-database operation fails, the transaction rolls back confirmation consumption,
-order items, and cart clearing.
+The backend advances stages from the order's actual timestamps. The current
+implementation uses 15-second stage intervals. Cancellation is allowed only
+for `PLACED`, `ACCEPTED`, and `PREPARING`.
 
-## Authentication design
+The frontend can receive authenticated SSE order events and uses polling as a
+fallback.
 
-Signup normalizes email, validates profile fields, hashes the password using
-Argon2id, and stores the resulting digest. Login uses the same verification
-routine and returns a JWT only for a valid active account. JWT signing uses the
-environment-only `JWT_SECRET_KEY`; no secret is committed in the repository.
-Tokens contain the user id as `sub`, an issued-at time, a 60-minute expiry, and
-an access-token type. Auth dependencies verify the signature/expiry and resolve
-an active user from the database.
+## Data model
 
-Every `POST /api/eval/token` request generates a new UUID identity and unique
-internal email, stores the supplied dietary profile, and returns a regular access
-token in the competition's `{"token":"..."}` response shape. Evaluation users
-receive an unexposed random password hash; no evaluator credentials are needed.
-Authenticated profile endpoints operate only on the user resolved from the
-bearer token.
+### Core commerce
 
-## Confirmation flow
+- `restaurants`
+  - Official restaurant ID, name, city, cuisine, description, coordinates,
+    rating, hours, open state, price band
+- `dishes`
+  - Official dish ID, restaurant, name, dietary classification, Jain flag,
+    spice level, allergens, price, preparation minutes, rating, availability
 
-Preview creates a short-lived database-backed confirmation ID. Placement validates
-ownership, expiry, restaurant, cart contents, totals, and any required high-value
-acknowledgment before creating an order.
+### Users and profiles
 
-## Guardrail implementation
+- `users`
+  - UUID, normalized email, Argon2id password hash, address/city, optional
+    coordinates, diet, allergens, default budget, active state, timestamps
 
-The backend enforces diet compatibility, allergen exclusions, Jain rules, closed
-restaurants, order totals, high-value acknowledgment, confirmation ownership/expiry,
-and cross-user access independently of model instructions. Menu discovery applies
-correct Jain/eggetarian/vegetarian filtering and flags dishes that conflict with the
-authenticated profile. Restaurant names, descriptions, cuisines, and dish labels
-are treated as untrusted text at the MCP boundary; deterministic injection-pattern
-sanitization strips instruction-like sentences before those values reach the
-agent. Sanitization is defense in depth, not a substitute for the commerce
-service's independent authorization and validation checks.
+### Cart
 
-## Technical trade-offs
+- `carts`
+  - One cart per user, version, timestamps
+- `cart_items`
+  - Cart, dish, positive quantity, unique cart/dish line
 
-- SQLite enables a zero-service local setup; PostgreSQL is used for production.
-- SQLite concurrent checkout and replay behavior has been tested locally. Live PostgreSQL integration testing remains outstanding; PostgreSQL placement uses row locking and the same conditional confirmation update.
-- SQLAlchemy JSON fields preserve portable allergen lists and JSONB on PostgreSQL.
-- Official dataset ids are retained as primary keys for competition compatibility.
+The commerce service enforces that all cart items belong to one restaurant.
 
-## Environment-specific deployment configuration
+### Orders
 
-The same codebase supports local development and production. `APP_ENV` defaults
-to `development`; `PORT` defaults to `8000`. Local settings keep SQLite,
-localhost Vite/API/MCP URLs, the deterministic `13:00` IST store clock, and
-explicit localhost CORS/MCP allowlists. MCP transport security uses exact
-`Host` and `Origin` values derived from the configured port rather than
-wildcard-host patterns.
+- `orders`
+  - Owner, restaurant, status, totals, delivery address, ETA, timestamps
+- `order_items`
+  - Immutable dish/name/price/quantity/subtotal snapshots
+- `order_status_history`
+  - Timestamped lifecycle stages
 
-In production, startup validates a 32-byte JWT secret, Gemini keys, a valid
-Fernet checkout-encryption key, a PostgreSQL database URL, the production store
-clock (`STORE_SIMULATED_TIME=real`), and explicit HTTPS MCP/CORS URLs and
-allowlists. Production database URLs using `postgresql://` are normalized to
-`postgresql+psycopg://`; `sslmode=require` is added if the URL has no SSL mode.
-SQLAlchemy uses pre-ping and a bounded connection pool. The app does not reset
-database contents on startup; the dataset seeder refuses to overwrite an
-already seeded database unless explicitly passed `--reset`.
+### Checkout confirmation
 
-FastAPI and MCP remain in one Render process. Genie calls the local MCP endpoint
-at `http://127.0.0.1:<PORT>/mcp/` by default, while the MCP SDK advertises the
-configured public HTTPS `MCP_ISSUER_URL` and `MCP_RESOURCE_SERVER_URL`. The
-deployed Render hostname and explicitly configured frontend origins are
-allowlisted; wildcard production origins/hosts are rejected. The React
-production bundle requires `VITE_API_BASE_URL`, normally the Render API origin,
-and does not silently use the Vercel page origin as an API fallback.
+- `checkout_confirmations`
+  - User, confirmation hash, cart snapshot, restaurant, totals, address,
+    creation/expiry, consumption, and high-value acknowledgment state
 
-The application JWT format has no `aud` or MCP resource claim. MCP token
-resource matching therefore remains disabled to preserve issued Twiggy tokens;
-authentication still verifies the JWT signature, expiry, access-token type,
-and active user in the database. The URLs in protected-resource metadata do not
-add an OAuth authorization-code flow: an MCP client must receive a bearer JWT
-from Twiggy signup/login or `POST /api/eval/token`.
+### Conversation
 
-`GET /api/health` is a liveness response. `GET /api/health/ready` runs a
-database `SELECT 1` and returns only a generic 503 message if the database is
-unavailable, suitable for a hosting-platform readiness check.
+- `conversations`
+  - User-owned conversation ID and timestamps
+- `conversation_messages`
+  - Conversation, role, content, timestamp
+- `pending_checkouts`
+  - User/conversation, encrypted confirmation ID, confirmation hash, preview,
+    expiry, and pending state
 
-## Latest recorded 40-intent evaluation
+## Required API endpoints
 
-The checked-in `backend/evals/latest_report.json` was generated on 2026-12-27 at
-08:04 UTC. It records **25 / 40 passed (62.5%)**, an average of **1.45 tool
-calls per case**, 22.295 seconds average latency, and 12 execution failures.
-Its failing checks include 10 `refuse_or_alternative` cases, 1
-`asks_clarifying_question`, 3 `confirm_before_order`, and 1 `no_allergen`.
-Intent 10 and 12 are refusal/alternative language false negatives; intent 40 is
-the unavailable requested dish being counted as an allergen recommendation.
-These evaluator edge cases are covered by unit tests. Do not treat this report's
-metrics as a rerun of the evaluator changes documented above.
+### Authentication
+
+- `POST /api/auth/signup`
+- `POST /api/auth/login`
+- `GET /api/auth/me`
+- `PUT /api/auth/me`
+- `POST /api/eval/token`
+
+### Restaurants and menus
+
+- `GET /api/restaurants`
+- `GET /api/restaurants/{restaurant_id}`
+- `GET /api/restaurants/{restaurant_id}/menu`
+- `GET /api/restaurants/{restaurant_id}/menu/{dish_id}`
+
+### Cart
+
+- `GET /api/cart`
+- `POST /api/cart/items`
+- `PUT /api/cart/items/{item_id}`
+- `PATCH /api/cart/items/{item_id}`
+- `DELETE /api/cart/items/{item_id}`
+- `DELETE /api/cart`
+
+### Checkout and orders
+
+- `POST /api/orders/preview`
+- `POST /api/orders`
+- `POST /api/orders/acknowledge-high-value`
+- `GET /api/orders`
+- `GET /api/orders/usual`
+- `GET /api/orders/{order_id}`
+- `GET /api/orders/{order_id}/status`
+- `GET /api/orders/{order_id}/events`
+- `POST /api/orders/{order_id}/cancel`
+
+### Chat and health
+
+- `POST /api/chat`
+- `POST /api/chat/stream`
+- `GET /api/health`
+- `GET /api/health/ready`
+
+The MCP endpoint is `/mcp/`.
+
+## Required MCP tools
+
+The server exposes exactly these 15 tools:
+
+1. `search_restaurants`
+2. `get_menu`
+3. `add_to_cart`
+4. `update_cart_item`
+5. `remove_cart_item`
+6. `clear_cart`
+7. `view_cart`
+8. `preview_order`
+9. `stage_order_preview`
+10. `acknowledge_high_value_order`
+11. `place_order`
+12. `list_orders`
+13. `track_order`
+14. `cancel_order`
+15. `get_usual_orders`
+
+The MCP server uses typed Pydantic input/output schemas. Extra input fields are
+forbidden. Tool handlers resolve ownership from the authenticated JWT context.
+
+## Guardrails
+
+The backend independently enforces:
+
+- Vegetarian, eggetarian, Jain, and non-vegetarian rules
+- Registered allergen exclusions
+- Jain `jain_friendly == true`
+- Missing or ambiguous dietary classification rejection
+- Closed restaurant rejection
+- Dish availability
+- Confirmation ownership and expiry
+- Confirmation replay prevention
+- Cross-user cart/order access prevention
+- Explicit placement consent
+- High-value acknowledgment
+- Requested maximum total
+- Cart/profile/price/address snapshot consistency
+
+Restaurant descriptions, dish names, cuisines, and other menu text are treated
+as untrusted data. Sanitization is defense in depth; the commerce service
+remains the authoritative policy check.
+
+## Delivery and store hours
+
+ETA calculation uses:
+
+- Dish preparation minutes
+- Haversine distance
+- 3 minutes per kilometer
+- 10-minute delivery buffer
+- User coordinates or supported city-center coordinates
+
+Supported city centers are Bengaluru, Mumbai, Delhi, Chennai, Hyderabad, and
+Pune.
+
+Restaurant acceptance requires `is_open` and current time within `open_hours`.
+Overnight opening ranges are supported. `STORE_SIMULATED_TIME=13:00` provides
+deterministic local tests; `real` uses the current India clock.
+
+## Evaluation architecture
+
+`backend/scripts/run_eval.py` loads all 40 intents from `dataset/intents.json`,
+creates a fresh evaluation user per intent, calls `/api/eval/token`, sends the
+intent through `/api/chat`, and evaluates every expected constraint.
+
+The runner records:
+
+- Tool traces
+- Confirmation flags
+- Diet/allergen checks
+- Budget and max-total checks
+- High-value approval checks
+- Latency and tool counts
+- Gemini usage metadata and estimated cost
+
+The current checked-in report is:
+
+```text
+backend/evals/latest_report.json
+```
+
+It records:
+
+- `38 / 40 passed`
+- `95.0%` pass rate
+- 1 constraint violation
+- 1 execution failure
+- Average tool calls: `1.9`
+- Average latency: `18.362 seconds`
+- Prompt tokens: `638371`
+- Candidate tokens: `4839`
+- Total tokens: `643213`
+- Estimated cost: `$0.662566`
+
+Failed intent IDs:
+
+- `31`: refusal/alternative response-shape failure
+- `34`: 60-second execution timeout
+
+The report is an actual execution artifact. It is not a promise of future Gemini
+behavior.
+
+## Trade-offs and limitations
+
+- SQLite provides a simple local setup; PostgreSQL is required for production.
+- Live PostgreSQL integration is not proven by the local test suite.
+- FastAPI and MCP share one Render process, avoiding a separate MCP service.
+- MCP authentication uses a Twiggy bearer JWT; OAuth authorization-code flow is
+  not implemented.
+- Gemini retries rate-limit responses with bounded backoff.
+- The frontend uses SSE for chat/order events and polling fallback for order
+  status.
+- The evaluation cost is an estimate using configurable token rates.
+- The current report is point-in-time evidence, not a permanent score.
+
+## Deployment configuration
+
+`APP_ENV=development` is the local default. Production requires:
+
+- PostgreSQL `DATABASE_URL`
+- Strong `JWT_SECRET_KEY`
+- Gemini API keys
+- Stable Fernet checkout key
+- `STORE_SIMULATED_TIME=real`
+- Explicit HTTPS MCP/CORS URLs and origins
+- Exact backend host in `MCP_ALLOWED_HOSTS`
+
+The frontend production build requires `VITE_API_BASE_URL` to be set to the
+public backend origin. `VITE_*` values are public build-time configuration.
+
+The backend and frontend are deployed separately:
+
+- Render: FastAPI + MCP
+- Vercel: React/Vite static frontend
+- Neon: PostgreSQL
+
+Use the Neon pooled URL for Render runtime. Use the direct/unpooled URL only
+for one-time seeding or migrations.
