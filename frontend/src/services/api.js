@@ -43,7 +43,7 @@ export const API_BASE_URL = normalizeApiBaseUrl(
 
 export const api = axios.create({
   baseURL: import.meta.env.DEV ? "/" : API_BASE_URL,
-  timeout: 20_000,
+  timeout: 45_000,
   headers: { Accept: "application/json" },
 });
 
