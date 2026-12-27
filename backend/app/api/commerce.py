@@ -45,6 +45,7 @@ from app.services.commerce_service import (
 from app.services.delivery_service import (
     dish_eta_minutes,
     restaurant_accepting_orders,
+    restaurant_eta_minutes_bulk,
     restaurant_eta_minutes,
 )
 
@@ -103,9 +104,10 @@ def list_restaurants(
         query = query.where(Restaurant.price_band <= max_price)
 
     restaurants = list(db.scalars(query.order_by(Restaurant.name, Restaurant.id)))
+    eta_by_restaurant = restaurant_eta_minutes_bulk(db, restaurants, user)
     enriched = []
     for restaurant in restaurants:
-        eta = restaurant_eta_minutes(db, restaurant, user)
+        eta = eta_by_restaurant[restaurant.id]
         if max_eta is not None and (eta is None or eta > max_eta):
             continue
         enriched.append(

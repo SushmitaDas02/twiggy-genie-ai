@@ -1,7 +1,7 @@
 import pytest
 from datetime import UTC, datetime, time, timedelta
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -175,6 +175,25 @@ def test_authenticated_restaurant_search_defaults_to_profile_city_and_eta(
     assert response.status_code == 200
     assert {item["city"] for item in response.json()["items"]} == {"Bengaluru"}
     assert isinstance(response.json()["items"][0]["eta_minutes"], int)
+
+
+def test_restaurant_search_uses_one_bulk_dish_query_for_eta(commerce_client):
+    test_session = app.state.test_session
+    engine = test_session.kw["bind"]
+    dish_selects = []
+
+    def count_dish_selects(_connection, _cursor, statement, _parameters, _context, _many):
+        if "FROM dishes" in statement:
+            dish_selects.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count_dish_selects)
+    try:
+        response = commerce_client.get("/api/restaurants")
+    finally:
+        event.remove(engine, "before_cursor_execute", count_dish_selects)
+
+    assert response.status_code == 200
+    assert len(dish_selects) == 1
 
 
 def test_overnight_restaurant_hours_are_supported():

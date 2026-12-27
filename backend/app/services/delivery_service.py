@@ -118,6 +118,49 @@ def restaurant_eta_minutes(
     return min(estimates) if estimates else None
 
 
+def restaurant_eta_minutes_bulk(
+    db: Session,
+    restaurants: list[Restaurant],
+    user: User | None,
+) -> dict[str, int | None]:
+    if not restaurants:
+        return {}
+
+    restaurant_ids = [restaurant.id for restaurant in restaurants]
+    dishes = db.scalars(
+        select(Dish).where(
+            Dish.restaurant_id.in_(restaurant_ids),
+            Dish.is_available.is_(True),
+        )
+    )
+    dishes_by_restaurant: dict[str, list[Dish]] = {
+        restaurant_id: []
+        for restaurant_id in restaurant_ids
+    }
+    for dish in dishes:
+        dishes_by_restaurant[dish.restaurant_id].append(dish)
+
+    estimates_by_restaurant: dict[str, int | None] = {}
+    for restaurant in restaurants:
+        resolved_origin = _resolved_origin(restaurant, user)
+        estimates = [
+            eta
+            for dish in dishes_by_restaurant[restaurant.id]
+            if user is None or not dish_profile_conflicts(dish, user)
+            if (
+                eta := delivery_eta_minutes(
+                    dish,
+                    restaurant,
+                    resolved_origin,
+                )
+            ) is not None
+        ]
+        estimates_by_restaurant[restaurant.id] = (
+            min(estimates) if estimates else None
+        )
+    return estimates_by_restaurant
+
+
 def dish_eta_minutes(
     dish: Dish,
     restaurant: Restaurant,
