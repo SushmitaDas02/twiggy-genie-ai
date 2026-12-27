@@ -15,6 +15,7 @@ class ToolTrace(BaseModel):
     arguments: dict[str, Any]
     status: Literal["success", "tool_error", "transport_error"]
     result_summary: dict[str, Any] | None = None
+    result: Any | None = None
     error: str | None = None
     duration_ms: int = Field(ge=0)
 
@@ -25,7 +26,13 @@ class ChatResponse(BaseModel):
     conversation_id: str
     response: str
     confirmation_required: bool = False
+    requires_high_value_approval: bool = False
+    standard_confirmed: bool = False
+    high_value_confirmed: bool = False
+    requested_max_total: int | None = None
     cart: dict[str, Any] | None = None
     order: dict[str, Any] | None = None
     pending_confirmation_expires_at: datetime | None = None
     tool_traces: list[ToolTrace] = Field(default_factory=list)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)

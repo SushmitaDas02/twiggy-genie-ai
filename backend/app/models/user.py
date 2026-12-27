@@ -15,7 +15,7 @@ class User(Base):
             "diet IN ('veg', 'nonveg', 'jain', 'eggetarian')",
             name="ck_users_diet",
         ),
-        CheckConstraint("default_budget > 0", name="ck_users_default_budget_positive"),
+        CheckConstraint("default_budget >= 0", name="ck_users_default_budget_positive"),
         Index("ix_users_city_diet", "city", "diet"),
     )
 

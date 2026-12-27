@@ -1,3 +1,6 @@
+from typing import Any
+
+
 class AgentError(Exception):
     pass
 
@@ -27,7 +30,14 @@ class MCPClientError(AgentError):
 
 
 class MCPToolError(AgentError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.metadata = metadata or {}
 
 
 class ConfirmationEncryptionError(AgentError):

@@ -29,10 +29,9 @@ MCP Python server using streamable HTTP.
 - Gemini-powered authenticated chat agent using only MCP tools
 - Persisted, user-owned conversations and message history
 - Deterministic explicit checkout approval with encrypted pending confirmation IDs
-
-## Remaining project work
-
-- Competition evaluation reporting remains outstanding.
+- Profile-budget reporting, explicit maximum-total enforcement, and a separate
+  second approval for orders above ₹2,000
+- Canonicalized, fresh, user-scoped evaluation tokens and a live evaluation runner
 
 ## Technology stack
 
@@ -256,6 +255,8 @@ structured cart/order data and sanitized tool traces:
   "conversation_id": "uuid",
   "response": "I found...",
   "confirmation_required": false,
+  "input_tokens": 0,
+  "output_tokens": 0,
   "cart": null,
   "order": null,
   "pending_confirmation_expires_at": null,
@@ -267,7 +268,7 @@ Conversation history is stored per authenticated user. A client cannot read or
 continue another user's conversation. A new conversation starts with empty
 history and no pending checkout.
 
-The agent uses the official `google-genai` SDK and discovers the ten MCP tools
+The agent uses the official `google-genai` SDK and discovers the twelve MCP tools
 from `/mcp`. It forwards the current request's bearer token to the MCP client.
 The MCP client validates tool names and JSON arguments before execution.
 
@@ -336,11 +337,13 @@ The agent follows the existing MCP checkout sequence:
 2. `preview_order`
 3. Present actual preview details
 4. Wait for a subsequent explicit approval
-5. Call `place_order` with `confirmed: true`
+5. For totals above ₹2,000, record the standard approval and wait for a separate
+   high-value approval
+6. Call `place_order` with `confirmed: true`
 
-The backend deterministically recognizes only exact whole-message approvals:
-"Yes, place my order", "Confirm order", or "Place my order". It does not trust
-Gemini to decide consent.
+The backend deterministically recognizes exact whole-message approvals and does
+not trust Gemini to decide consent. A high-value order requires a distinct
+second approval in addition to the standard checkout approval.
 
 The raw MCP confirmation ID is encrypted with Fernet and stored in
 `pending_checkouts`. Only a SHA-256 verification hash and sanitized preview JSON
@@ -386,31 +389,42 @@ search as a user types.
 ### Cart
 
 - `GET /api/cart`
-- `POST /api/cart/items` with `{"dish_id":"D0001","quantity":2}`
-- `PATCH /api/cart/items/{dish_id}` with `{"quantity":3}`
+- `POST /api/cart/items` with `{"dish_id":"D0001","quantity":2}` and optional
+  `max_total`
+- `PATCH /api/cart/items/{dish_id}` with `{"quantity":3}` and optional
+  `max_total`
 - `DELETE /api/cart/items/{dish_id}`
 - `DELETE /api/cart`
 
 The backend recalculates every subtotal from the current dish price. A cart can
 contain items from multiple restaurants; `restaurant_groups` contains each
 restaurant's items and subtotal. The flattened `items`, `restaurant_id`, and
-`restaurant_name` fields remain available for existing clients.
+`restaurant_name` fields remain available for existing clients. Cart responses
+also include item subtotal, fees/taxes, final total, profile budget status, and
+any requested cap. The profile budget is a soft guide; `max_total` is a hard
+limit enforced before cart mutations.
 
 ### Orders
 
-- `POST /api/orders/preview` returns the backend-calculated checkout preview.
-- `POST /api/orders` creates an order and clears the cart only after commit.
+- `POST /api/orders/preview` returns the backend-calculated checkout preview
+  and a secure, expiring `confirmation_id`; optional `max_total` is a hard cap.
+- `POST /api/orders/confirm` records `standard` or `high_value` approval for an
+  owned checkout confirmation.
+- `POST /api/orders` requires the preview's `confirmation_id` and
+  `confirmed: true`; it clears the cart only after commit.
 - `GET /api/orders` lists the authenticated user's orders.
 - `GET /api/orders/{order_id}` returns one owned order.
 - `GET /api/orders/{order_id}/track` returns the current status.
 - `POST /api/orders/{order_id}/cancel` cancels an eligible order.
 
-Order placement rejects empty carts, closed restaurants, unavailable dishes,
-and inconsistent cart contents. Every restaurant represented in the cart must
-be open at checkout. One order is created for the complete cart, with a combined
-total and a shared order lifecycle. Responses include `restaurant_groups`, and
-each order item stores its restaurant id/name as well as immutable dish name,
-price, quantity, and subtotal snapshots.
+Order placement rejects missing/expired confirmations, empty carts, closed
+restaurants, unavailable dishes, and inconsistent cart contents. Orders above
+₹2,000 require standard approval and a second high-value approval. Every
+restaurant represented in the cart must be open at checkout. One order is
+created for the complete cart, with a combined total and a shared order
+lifecycle. Responses include `restaurant_groups`, and each order item stores
+its restaurant id/name as well as immutable dish name, price, quantity, and
+subtotal snapshots.
 
 Order placement and modification timestamps are stored as UTC and serialized
 with an explicit `Z` offset. SQLite removes timezone metadata from stored
@@ -419,8 +433,7 @@ naive historical SQLite values are interpreted as UTC on API serialization
 without rewriting the stored records. The UI displays `created_at` as the
 placement time and formats it in the browser's local timezone.
 
-The commerce API preview is intentionally basic and does not create a
-confirmation ID. The MCP `preview_order` tool adds the persistent, expiring
+The REST and MCP preview endpoints use the same persistent, expiring
 confirmation workflow described below.
 
 ## MCP server
@@ -456,7 +469,7 @@ Local MCP client configuration example:
 }
 ```
 
-The MCP server currently exposes ten tools:
+The MCP server currently exposes twelve tools:
 
 - `search_restaurants`
   - `search`, `city`, `cuisine`, `vegetarian`, `min_rating`, `price_min`,
@@ -469,11 +482,16 @@ The MCP server currently exposes ten tools:
   - required `dish_id`; optional `quantity` (defaults to 1)
 - `remove_from_cart`
   - required `dish_id`
+- `set_cart_quantity`
+  - required `dish_id` and exact `quantity`; optional `max_total`
 - `view_cart`
-  - no arguments
+  - optional `max_total`
 - `preview_order`
-  - no arguments
+  - optional `max_total`
   - calculates the current checkout and creates a secure, expiring confirmation
+- `confirm_checkout`
+  - required `confirmation_id`, `approval_type` (`standard` or `high_value`),
+    and `confirmed: true`
 - `place_order`
   - required `confirmation_id`
   - required `confirmed: true`
@@ -505,9 +523,15 @@ stores only its SHA-256 hash, exact checkout snapshot, ownership, creation and
 expiry timestamps, and consumption/invalidation state.
 
 `CONFIRMATION_EXPIRY_MINUTES` controls the preview lifetime and defaults to 10
-minutes. `place_order` requires both a valid confirmation ID and
-`confirmed: true`. A generated preview is not consent; the backend rejects
-missing or false confirmation indicators.
+minutes. `place_order` requires a valid confirmation ID, `confirmed: true`,
+and a persisted standard approval recorded by `confirm_checkout`. A generated
+preview is not consent; the backend rejects missing or false confirmation
+indicators.
+
+Orders above ₹2,000 also require two persisted approvals against that same
+confirmation: `standard` first, followed by a distinct `high_value` approval.
+The profile budget is shown as a soft guide; an explicit `max_total` is a hard
+cap checked before cart mutations, preview approval, and placement.
 
 Before placement, the backend validates confirmation ownership, expiry,
 consumption, cart contents, quantities, prices, restaurant status, dish
@@ -533,9 +557,28 @@ environment, run `python seed_database.py --reset`, and start with:
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-## Actual evaluation results
+## Evaluation runner
 
-No evaluation has been run yet.
+Run the official intent suite against a running API with a configured Gemini
+key. Start the API from `backend/`, then run one of these commands from that
+directory:
+
+```powershell
+python -m evals.run_eval --slice canonical6
+python -m evals.run_eval --slice deduped
+python -m evals.run_eval --slice full40
+```
+
+`canonical6` selects intent IDs 1–6, `deduped` keeps the first instance of each
+normalized prompt, and `full40` runs all official cases. Set `TWIGGY_API_URL`
+when the API is not at `http://127.0.0.1:8000`. Reports include actual
+responses, MCP traces, confirmation flags, constraint checks, latency, and tool
+counts. Gemini-reported token counts are included; estimated cost is computed
+only when both `GEMINI_INPUT_COST_PER_MILLION_USD` and
+`GEMINI_OUTPUT_COST_PER_MILLION_USD` are configured. Use `--output <path>` to
+save the JSON report.
+
+No live evaluation run has been recorded in this repository yet.
 
 ## AI usage log
 

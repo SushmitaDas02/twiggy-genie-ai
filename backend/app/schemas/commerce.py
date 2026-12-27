@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
@@ -61,10 +62,12 @@ class DishListResponse(BaseModel):
 class CartItemAdd(BaseModel):
     dish_id: str = Field(min_length=1, max_length=16)
     quantity: int = Field(gt=0, le=100)
+    max_total: int | None = Field(default=None, ge=0, le=1_000_000)
 
 
 class CartItemUpdate(BaseModel):
     quantity: int = Field(gt=0, le=100)
+    max_total: int | None = Field(default=None, ge=0, le=1_000_000)
 
 
 class CartItemRead(BaseModel):
@@ -78,6 +81,8 @@ class CartItemRead(BaseModel):
     available: bool
     dietary_allowed: bool = True
     dietary_issue: str | None = None
+    over_profile_budget: bool = False
+    over_requested_max_total: bool = False
 
 
 class CartRestaurantGroup(BaseModel):
@@ -93,6 +98,15 @@ class CartRead(BaseModel):
     items: list[CartItemRead]
     restaurant_groups: list[CartRestaurantGroup] = Field(default_factory=list)
     subtotal: int
+    item_subtotal: int = 0
+    fees: int = 0
+    taxes: int = 0
+    final_total: int = 0
+    profile_budget: float = 0
+    requested_max_total: int | None = None
+    within_budget: bool = True
+    within_requested_cap: bool = True
+    budget_delta: float = 0
 
 
 class ClearCartResponse(BaseModel):
@@ -101,10 +115,19 @@ class ClearCartResponse(BaseModel):
 
 class OrderPreviewRequest(BaseModel):
     address: str | None = Field(default=None, min_length=1, max_length=500)
+    max_total: int | None = Field(default=None, ge=0, le=1_000_000)
 
 
 class PlaceOrderRequest(BaseModel):
     address: str | None = Field(default=None, min_length=1, max_length=500)
+    confirmation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    confirmed: bool = False
+
+
+class CheckoutApprovalRequest(BaseModel):
+    confirmation_id: str = Field(min_length=1, max_length=128)
+    approval_type: Literal["standard", "high_value"]
+    confirmed: bool
 
 
 class OrderPreviewItem(BaseModel):
@@ -133,11 +156,44 @@ class OrderPreviewRead(BaseModel):
     item_subtotal: int
     delivery_fee: int
     final_total: int
+    fees: int = 0
+    taxes: int = 0
+    profile_budget: float = 0
+    requested_max_total: int | None = None
+    within_budget: bool = True
+    within_requested_cap: bool = True
+    budget_delta: float = 0
 
 
 class ConfirmationPreviewRead(OrderPreviewRead):
     confirmation_id: str
     expires_at: datetime
+    requires_high_value_approval: bool = False
+    standard_confirmed: bool = False
+    high_value_confirmed: bool = False
+
+
+class SafeAlternativeRead(BaseModel):
+    dish_id: str
+    restaurant_id: str
+    restaurant_name: str
+    name: str
+    veg_type: str
+    jain_friendly: bool
+    allergens: list[str]
+    price: int
+    in_profile_budget: bool
+    within_requested_cap: bool
+
+
+class DishRejectionRead(BaseModel):
+    code: str
+    message: str
+    dish_id: str
+    diet: str
+    classification: str | None = None
+    allergens: list[str] = Field(default_factory=list)
+    alternatives: list[SafeAlternativeRead] = Field(default_factory=list)
 
 
 class OrderStatus(str, Enum):

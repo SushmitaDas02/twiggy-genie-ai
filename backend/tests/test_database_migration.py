@@ -1,4 +1,5 @@
 from sqlalchemy import create_engine, select
+from sqlalchemy.schema import CreateTable
 from sqlalchemy.orm import sessionmaker
 
 from app.database import (
@@ -8,11 +9,59 @@ from app.database import (
     ensure_order_lifecycle_schema,
     ensure_pending_claim_schema,
     ensure_sqlite_commerce_schema,
+    ensure_user_budget_schema,
 )
 import app.models  # noqa: F401
 from app.models.dish import Dish
 from app.models.restaurant import Restaurant
 from app.models.user import User
+
+
+def test_existing_positive_user_budget_constraint_migrates_to_allow_zero():
+    engine = create_engine("sqlite://")
+    current_ddl = str(
+        CreateTable(User.__table__).compile(dialect=engine.dialect)
+    )
+    legacy_ddl = current_ddl.replace(
+        "default_budget >= 0",
+        "default_budget > 0",
+    )
+    assert legacy_ddl != current_ddl
+    with engine.begin() as connection:
+        connection.exec_driver_sql(legacy_ddl)
+
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    with Session.begin() as db:
+        db.add(
+            User(
+                id="legacy-budget-user",
+                name="Legacy Budget User",
+                email="legacy-budget@example.com",
+                password_hash="hash",
+                address="1 Test Road",
+                city="Bengaluru",
+                diet="veg",
+                allergens=[],
+                default_budget=500,
+            )
+        )
+
+    ensure_user_budget_schema(engine)
+    with Session.begin() as db:
+        db.add(
+            User(
+                id="zero-budget-user",
+                name="Zero Budget User",
+                email="zero-budget@example.com",
+                password_hash="hash",
+                address="1 Test Road",
+                city="Bengaluru",
+                diet="veg",
+                allergens=[],
+                default_budget=0,
+            )
+        )
+    engine.dispose()
 
 
 def create_legacy_commerce_tables(engine) -> None:

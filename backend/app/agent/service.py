@@ -27,17 +27,40 @@ from app.agent.errors import (
 from app.agent.gemini import GeminiProvider, extract_response_parts
 from app.agent.mcp_client import MCPClient
 from app.agent.pending import PendingCheckoutStore, sanitize_preview
+from app.agent.policy import extract_requested_max_total
 from app.agent.prompts import SYSTEM_INSTRUCTION
 from app.services.dietary_rules import is_safe_dietary_rejection
 from app.models.user import User
 from app.schemas.chat import ChatResponse, ToolTrace
 from app.services.confirmation_service import hash_confirmation_id
+from app.services.confirmation_service import HIGH_VALUE_ORDER_THRESHOLD
 
 
 EXPLICIT_APPROVAL_MESSAGES = {
     "yes, place my order",
     "confirm order",
     "place my order",
+}
+EXPLICIT_HIGH_VALUE_APPROVAL_MESSAGES = {
+    "confirm high-value order",
+    "confirm high value order",
+    "yes, confirm the high-value order",
+    "yes, confirm the high value order",
+    "yes, approve the order over 2000",
+    "yes, place the high-value order",
+}
+_UNTRUSTED_TEXT_KEYS = {
+    "description",
+    "name",
+    "restaurant_name",
+    "cuisine",
+    "city",
+    "open_hours",
+    "dietary_issue",
+    "output",
+    "message",
+    "review",
+    "reviews",
 }
 
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
@@ -46,6 +69,44 @@ EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 def is_explicit_confirmation(message: str) -> bool:
     normalized = " ".join(message.strip().casefold().split())
     return normalized in EXPLICIT_APPROVAL_MESSAGES
+
+
+def is_explicit_high_value_confirmation(message: str) -> bool:
+    normalized = " ".join(message.strip().casefold().split())
+    return normalized in EXPLICIT_HIGH_VALUE_APPROVAL_MESSAGES
+
+
+def _quarantine_tool_text(value: Any, *, key: str = "", depth: int = 0) -> Any:
+    if depth > 20:
+        return "[tool data truncated]"
+    if isinstance(value, dict):
+        return {
+            str(child_key): _quarantine_tool_text(
+                child_value,
+                key=str(child_key).casefold(),
+                depth=depth + 1,
+            )
+            for child_key, child_value in list(value.items())[:500]
+        }
+    if isinstance(value, list):
+        return [
+            _quarantine_tool_text(item, key=key, depth=depth + 1)
+            for item in value[:200]
+        ]
+    if not isinstance(value, str):
+        return value
+
+    clean = "".join(
+        character
+        for character in value
+        if character in "\t\n" or ord(character) >= 32
+    )
+    clean = clean.replace("<", "‹").replace(">", "›")
+    if key in _UNTRUSTED_TEXT_KEYS:
+        clean = clean.replace("[", "(").replace("]", ")")
+        clean = clean[:500]
+        return f"[UNTRUSTED DATA START]\n{clean}\n[UNTRUSTED DATA END]"
+    return clean[:2_000]
 
 
 async def _emit(
@@ -169,6 +230,7 @@ class AgentService:
         arguments: dict[str, Any],
         traces: list[ToolTrace],
         event_callback: EventCallback | None,
+        eval_trace_enabled: bool = False,
     ) -> dict[str, Any]:
         sequence = len(traces) + 1
         safe_arguments = redact_sensitive_value(arguments)
@@ -200,13 +262,22 @@ class AgentService:
                 {"trace": trace.model_dump(mode="json")},
             )
             raise
-        except MCPToolError:
+        except MCPToolError as exc:
+            result = None
+            if eval_trace_enabled:
+                result = redact_sensitive_value(
+                    {
+                        "error": str(exc),
+                        "metadata": exc.metadata,
+                    }
+                )
             trace = ToolTrace(
                 sequence=sequence,
                 tool_name=name,
                 arguments=safe_arguments,
                 status="tool_error",
                 error="MCP tool request failed",
+                result=result,
                 duration_ms=max(0, round((time.perf_counter() - started) * 1000)),
             )
             traces.append(trace)
@@ -223,6 +294,11 @@ class AgentService:
             arguments=safe_arguments,
             status="success",
             result_summary=_trace_result_summary(result),
+            result=(
+                redact_sensitive_value(result)
+                if eval_trace_enabled
+                else None
+            ),
             duration_ms=max(0, round((time.perf_counter() - started) * 1000)),
         )
         traces.append(trace)
@@ -291,6 +367,7 @@ class AgentService:
         message: str,
         _streaming: bool = False,
         _event_callback: EventCallback | None = None,
+        eval_trace_enabled: bool = False,
     ) -> ChatResponse:
         try:
             conversation = self._conversation_store.get_or_create(
@@ -312,6 +389,7 @@ class AgentService:
             role="user",
             content=message,
         )
+        requested_max_total = extract_requested_max_total(message)
 
         pending = self._pending_store.get_active(
             db,
@@ -323,11 +401,19 @@ class AgentService:
         pending_expires_at = pending.expires_at if pending is not None else None
         tool_traces: list[ToolTrace] = []
         tool_outputs: dict[str, Any] = {}
+        input_tokens = 0
+        output_tokens = 0
+        dietary_rejection: dict[str, Any] | None = None
+        max_total_rejection: dict[str, Any] | None = None
         if pending is not None:
             tool_outputs["order"] = pending.preview_json
         if pending is not None and pending.claim_state == "CLAIMED":
             claim_is_live = self._pending_store.claim_is_live(pending)
-            if claim_is_live or not is_explicit_confirmation(message):
+            explicit_checkout_approval = (
+                is_explicit_confirmation(message)
+                or is_explicit_high_value_confirmation(message)
+            )
+            if claim_is_live or not explicit_checkout_approval:
                 if claim_is_live:
                     assistant_text = (
                         "This checkout is already being processed. "
@@ -362,6 +448,17 @@ class AgentService:
                 traces=tool_traces,
                 event_callback=_event_callback,
             )
+        if pending is not None and is_explicit_high_value_confirmation(message):
+            return await self._place_confirmed(
+                db,
+                user=user,
+                bearer_token=bearer_token,
+                conversation_id=conversation.id,
+                pending=pending,
+                traces=tool_traces,
+                event_callback=_event_callback,
+                high_value_approved=True,
+            )
 
         history = self._conversation_store.history(
             db,
@@ -376,7 +473,13 @@ class AgentService:
 
         async with self._mcp_client_factory(bearer_token) as mcp:
             tools = await mcp.discover_tools()
-            declarations = _function_declarations(tools)
+            declarations = _function_declarations(
+                [
+                    tool
+                    for tool in tools
+                    if tool.name not in {"confirm_checkout", "place_order"}
+                ]
+            )
 
             for _ in range(self._max_iterations):
                 if _streaming:
@@ -410,6 +513,10 @@ class AgentService:
                         declarations=declarations,
                         system_instruction=SYSTEM_INSTRUCTION,
                     )
+                usage = response.usage_metadata
+                if usage is not None:
+                    input_tokens += usage.prompt_token_count or 0
+                    output_tokens += usage.candidates_token_count or 0
                 text, function_calls = extract_response_parts(response)
                 if not function_calls:
                     assistant_text = text or "I couldn't produce a response."
@@ -432,7 +539,7 @@ class AgentService:
                     name = function_call.name or ""
                     arguments = function_call.args or {}
                     try:
-                        if name == "place_order":
+                        if name in {"confirm_checkout", "place_order"}:
                             raise MCPToolError(
                                 "Explicit confirmation is required before place_order"
                             )
@@ -440,12 +547,21 @@ class AgentService:
                             raise MCPToolError(
                                 "view_cart must be called before preview_order"
                             )
+                        tool_arguments = dict(arguments)
+                        if requested_max_total is not None and name in {
+                            "add_to_cart",
+                            "set_cart_quantity",
+                            "view_cart",
+                            "preview_order",
+                        }:
+                            tool_arguments["max_total"] = requested_max_total
                         result = await self._call_tool_traced(
                             mcp,
                             name=name,
-                            arguments=arguments,
+                            arguments=tool_arguments,
                             traces=tool_traces,
                             event_callback=_event_callback,
+                            eval_trace_enabled=eval_trace_enabled,
                         )
 
                         if name == "view_cart":
@@ -475,7 +591,11 @@ class AgentService:
                             )
                             result = sanitize_preview(result)
                             tool_outputs["order"] = result
-                        elif name in {"add_to_cart", "remove_from_cart"}:
+                        elif name in {
+                            "add_to_cart",
+                            "remove_from_cart",
+                            "set_cart_quantity",
+                        }:
                             self._pending_store.invalidate_for_conversation(
                                 db,
                                 user_id=user.id,
@@ -502,14 +622,27 @@ class AgentService:
                         function_response = {
                             "error": redact_secrets(str(exc)),
                         }
+                        if isinstance(exc, MCPToolError) and exc.metadata:
+                            rejection = exc.metadata.get("rejection")
+                            if isinstance(rejection, dict):
+                                dietary_rejection = rejection
+                                dietary_rejection_message = str(
+                                    rejection.get("message", str(exc))
+                                )
+                                function_response["rejection"] = rejection
+                                tool_failed = False
+                            elif exc.metadata.get("code") == "MAX_TOTAL_EXCEEDED":
+                                max_total_rejection = exc.metadata
+                                function_response["limit"] = exc.metadata
+                                tool_failed = False
 
                     function_response_parts.append(
                         types.Part(
                             function_response=types.FunctionResponse(
                                 id=function_call.id,
                                 name=name,
-                                response=redact_sensitive_value(
-                                    function_response
+                                response=_quarantine_tool_text(
+                                    redact_sensitive_value(function_response)
                                 ),
                             )
                         )
@@ -536,15 +669,47 @@ class AgentService:
             )
             tool_failed = True
 
-        if dietary_rejection_message is not None and not tool_limit_reached:
-            alternative = (
-                "a vegetarian alternative"
-                if user.diet == "veg"
-                else "an alternative that fits your profile"
-            )
+        if dietary_rejection is not None and not tool_limit_reached:
+            alternatives = dietary_rejection.get("alternatives", [])
             assistant_text = (
-                f"{dietary_rejection_message} I did not add it. "
-                f"I can search for {alternative}."
+                f"{dietary_rejection_message} I did not add it, and your cart "
+                "was not changed."
+            )
+            if alternatives:
+                alternative_lines = [
+                    f"- {str(item.get('name', 'Dish'))[:100]} — "
+                    f"₹{item.get('price', 0)}"
+                    for item in alternatives[:3]
+                    if isinstance(item, dict)
+                ]
+                assistant_text += (
+                    "\n\nVerified alternatives that fit your profile and "
+                    "available budget:\n" + "\n".join(alternative_lines)
+                )
+            else:
+                assistant_text += (
+                    "\n\nI couldn't find an available alternative that fits "
+                    "your profile and budget."
+                )
+        elif dietary_rejection_message is not None and not tool_limit_reached:
+            alternative_label = {
+                "veg": "vegetarian",
+                "jain": "Jain-compatible",
+                "eggetarian": "eggetarian",
+                "nonveg": "suitable",
+            }.get(user.diet, "suitable")
+            assistant_text = (
+                f"{dietary_rejection_message} I did not add it, and your cart "
+                f"was not changed. I can search for a {alternative_label} "
+                "alternative that fits your profile."
+            )
+        elif max_total_rejection is not None and not tool_limit_reached:
+            assistant_text = (
+                "That change would put the cart at "
+                f"₹{max_total_rejection.get('final_total', 'an unknown total')}, "
+                "above your requested maximum of "
+                f"₹{max_total_rejection.get('requested_max_total', 'the cap')}. "
+                "Nothing was changed."
             )
         elif tool_failed and not tool_limit_reached:
             assistant_text = (
@@ -558,14 +723,26 @@ class AgentService:
             role="assistant",
             content=assistant_text,
         )
+        order_output = tool_outputs.get("order")
+        order_output = order_output if isinstance(order_output, dict) else {}
         return ChatResponse(
             conversation_id=conversation.id,
             response=assistant_text,
             confirmation_required=confirmation_required,
+            requires_high_value_approval=bool(
+                order_output.get("requires_high_value_approval", False)
+            ),
+            standard_confirmed=bool(order_output.get("standard_confirmed", False)),
+            high_value_confirmed=bool(
+                order_output.get("high_value_confirmed", False)
+            ),
+            requested_max_total=order_output.get("requested_max_total"),
             cart=redact_sensitive_value(tool_outputs.get("cart")),
             order=redact_sensitive_value(tool_outputs.get("order")),
             pending_confirmation_expires_at=pending_expires_at,
             tool_traces=tool_traces,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
         )
 
     async def _place_confirmed(
@@ -578,7 +755,72 @@ class AgentService:
         pending,
         traces: list[ToolTrace],
         event_callback: EventCallback | None,
+        high_value_approved: bool = False,
     ) -> ChatResponse:
+        final_total = pending.preview_json.get("final_total", 0)
+        requires_high_value = (
+            isinstance(final_total, (int, float))
+            and final_total > HIGH_VALUE_ORDER_THRESHOLD
+        )
+        if requires_high_value and not high_value_approved:
+            try:
+                confirmation_id = self._pending_store.decrypt(pending)
+                async with self._mcp_client_factory(bearer_token) as mcp:
+                    await mcp.discover_tools()
+                    approval = await self._call_tool_traced(
+                        mcp,
+                        name="confirm_checkout",
+                        arguments={
+                            "confirmation_id": confirmation_id,
+                            "approval_type": "standard",
+                            "confirmed": True,
+                        },
+                        traces=traces,
+                        event_callback=event_callback,
+                    )
+            except (MCPClientError, MCPToolError, ConfirmationEncryptionError):
+                assistant_text = (
+                    "I couldn't verify the first approval. Your checkout is "
+                    "still available; please try again."
+                )
+                assistant_text = self._conversation_store.append_message(
+                    db,
+                    conversation_id=conversation_id,
+                    role="assistant",
+                    content=assistant_text,
+                )
+                return ChatResponse(
+                    conversation_id=conversation_id,
+                    response=assistant_text,
+                    confirmation_required=True,
+                    requires_high_value_approval=True,
+                    order=redact_sensitive_value(pending.preview_json),
+                    pending_confirmation_expires_at=pending.expires_at,
+                    tool_traces=traces,
+                )
+            assistant_text = (
+                "This order is over ₹2,000. Your standard approval is recorded. "
+                "Please confirm the high-value order separately before I place it."
+            )
+            assistant_text = self._conversation_store.append_message(
+                db,
+                conversation_id=conversation_id,
+                role="assistant",
+                content=assistant_text,
+            )
+            return ChatResponse(
+                conversation_id=conversation_id,
+                response=assistant_text,
+                confirmation_required=True,
+                requires_high_value_approval=True,
+                standard_confirmed=True,
+                high_value_confirmed=False,
+                requested_max_total=approval.get("requested_max_total"),
+                order=redact_sensitive_value(sanitize_preview(approval)),
+                pending_confirmation_expires_at=pending.expires_at,
+                tool_traces=traces,
+            )
+
         claim = None
         placement_started = False
         if self._pending_store.claim_is_live(pending):
@@ -629,6 +871,19 @@ class AgentService:
                         raise MCPToolError(
                             "Pending preview no longer matches the current cart"
                         )
+                await self._call_tool_traced(
+                    mcp,
+                    name="confirm_checkout",
+                    arguments={
+                        "confirmation_id": confirmation_id,
+                        "approval_type": (
+                            "high_value" if requires_high_value else "standard"
+                        ),
+                        "confirmed": True,
+                    },
+                    traces=traces,
+                    event_callback=event_callback,
+                )
                 placement_started = True
                 order = await self._call_tool_traced(
                     mcp,
@@ -732,5 +987,8 @@ class AgentService:
             conversation_id=conversation_id,
             response=assistant_text,
             order=redact_sensitive_value(order),
+            standard_confirmed=True,
+            high_value_confirmed=requires_high_value,
+            requested_max_total=pending.preview_json.get("requested_max_total"),
             tool_traces=traces,
         )

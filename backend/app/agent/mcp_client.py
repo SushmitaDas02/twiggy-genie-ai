@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 from typing import Any
@@ -15,13 +16,27 @@ from app.services.dietary_rules import safe_dietary_rejection
 
 logger = logging.getLogger(__name__)
 
+
+def _structured_tool_error(error_message: str) -> dict[str, Any] | None:
+    json_start = error_message.find("{")
+    if json_start < 0:
+        return None
+    try:
+        parsed = json.loads(error_message[json_start:])
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 ALLOWED_MCP_TOOLS = {
     "search_restaurants",
     "get_menu",
     "add_to_cart",
     "remove_from_cart",
+    "set_cart_quantity",
     "view_cart",
     "preview_order",
+    "confirm_checkout",
     "place_order",
     "track_order",
     "cancel_order",
@@ -154,6 +169,26 @@ class MCPClient:
                 for item in result.content
                 if hasattr(item, "text") and item.text
             )
+            structured_error = _structured_tool_error(error_message)
+            if (
+                isinstance(structured_error, dict)
+                and isinstance(structured_error.get("code"), str)
+                and isinstance(structured_error.get("message"), str)
+                and structured_error["code"]
+                in {
+                    "ALLERGEN_CONFLICT",
+                    "DIET_CONFLICT",
+                    "JAIN_COMPATIBILITY_CONFLICT",
+                    "UNVERIFIED_DIETARY_CLASSIFICATION",
+                    "MAX_TOTAL_EXCEEDED",
+                    "HIGH_VALUE_APPROVAL_REQUIRED",
+                    "STANDARD_CONFIRMATION_REQUIRED",
+                }
+            ):
+                raise MCPToolError(
+                    structured_error["message"],
+                    metadata=structured_error,
+                )
             dietary_rejection = safe_dietary_rejection(error_message)
             if dietary_rejection is not None:
                 raise MCPToolError(dietary_rejection)

@@ -70,7 +70,7 @@ def test_successful_registration_hashes_password(client: TestClient):
     payload = response.json()
     assert payload["token_type"] == "bearer"
     assert payload["user"]["email"] == "test@example.com"
-    assert payload["user"]["allergens"] == ["peanuts"]
+    assert payload["user"]["allergens"] == ["peanut"]
     assert payload["user"]["default_budget"] == 500
     assert payload["user"]["id"]
     with app.state.test_session() as db:
@@ -154,7 +154,7 @@ def test_authenticated_user_can_update_profile(client: TestClient):
 
     assert response.status_code == 200
     assert response.json()["diet"] == "jain"
-    assert response.json()["allergens"] == ["tree nuts", "peanuts"]
+    assert response.json()["allergens"] == ["tree_nut", "peanut"]
     assert response.json()["city"] == "Mysuru"
     assert response.json()["default_budget"] == 750
 
@@ -214,6 +214,48 @@ def test_each_evaluation_request_creates_a_fresh_user(client: TestClient):
     assert first_profile["allergens"] == ["sesame"]
     assert first_profile["city"] == "Pune"
     assert first_profile["default_budget"] == 650
+
+
+def test_evaluation_contract_canonicalizes_profile_and_keeps_tokens_isolated(
+    client: TestClient,
+):
+    body = {
+        "diet": "  Vegetarian ",
+        "allergens": [" Peanuts ", "MILK products", "nuts"],
+        "city": " bangalore ",
+        "budget": 0,
+    }
+
+    first_token = client.post("/api/eval/token", json=body).json()["token"]
+    second_token = client.post("/api/eval/token", json=body).json()["token"]
+    first_profile = client.get(
+        "/api/auth/me",
+        headers=auth_header(first_token),
+    ).json()
+    second_profile = client.get(
+        "/api/auth/me",
+        headers=auth_header(second_token),
+    ).json()
+
+    assert first_profile["id"] != second_profile["id"]
+    assert first_profile["diet"] == "veg"
+    assert first_profile["allergens"] == ["peanut", "dairy", "tree_nut"]
+    assert first_profile["city"] == "Bengaluru"
+    assert first_profile["default_budget"] == 0
+
+    first_users_cart = client.get(
+        "/api/cart",
+        headers=auth_header(first_token),
+    )
+    second_users_cart = client.get(
+        "/api/cart",
+        headers=auth_header(second_token),
+    )
+    assert first_users_cart.status_code == 200
+    assert first_users_cart.json()["profile_budget"] == 0
+    assert first_users_cart.json()["items"] == []
+    assert second_users_cart.status_code == 200
+    assert second_users_cart.json()["items"] == []
 
 
 def test_evaluation_token_authenticates_against_me(client: TestClient):

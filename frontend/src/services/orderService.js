@@ -1,12 +1,28 @@
 import { api } from "./api";
 
-export async function previewOrder(address) {
-  const { data } = await api.post("/api/orders/preview", { address });
+export async function previewOrder(address, maxTotal) {
+  const { data } = await api.post("/api/orders/preview", {
+    address,
+    max_total: maxTotal,
+  });
   return data;
 }
 
-export async function placeOrder(address) {
-  const { data } = await api.post("/api/orders", { address });
+export async function confirmCheckout(confirmationId, approvalType) {
+  const { data } = await api.post("/api/orders/confirm", {
+    confirmation_id: confirmationId,
+    approval_type: approvalType,
+    confirmed: true,
+  });
+  return data;
+}
+
+export async function placeOrder(confirmationId, address) {
+  const { data } = await api.post("/api/orders", {
+    confirmation_id: confirmationId,
+    confirmed: true,
+    address,
+  });
   return data;
 }
 

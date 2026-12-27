@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+import json
 from typing import Annotated, Literal
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -20,9 +21,15 @@ from app.schemas.commerce import (
     RestaurantListResponse,
 )
 from app.models.user import User
-from app.services.cart_service import add_to_cart, remove_cart_item, view_cart
+from app.services.cart_service import (
+    add_to_cart,
+    remove_cart_item,
+    update_cart_item,
+    view_cart,
+)
 from app.services.confirmation_service import (
     consume_checkout_confirmation,
+    record_checkout_approval,
     create_checkout_preview,
 )
 from app.services.errors import CommerceError
@@ -39,7 +46,19 @@ from app.mcp_server.auth import JwtTokenVerifier, get_authenticated_user_id
 
 
 def _raise_tool_error(exc: CommerceError) -> None:
-    raise ToolError(exc.detail) from exc
+    if exc.code is None:
+        raise ToolError(exc.detail) from exc
+    raise ToolError(
+        json.dumps(
+            {
+                "code": exc.code,
+                "message": exc.detail,
+                **exc.metadata,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    ) from exc
 
 
 def _load_active_user(db: Session, user_id: str) -> User:
@@ -115,7 +134,7 @@ def create_mcp_server(
         page_size: Annotated[int, Field(ge=1, le=100)] = 20,
         ctx: Context | None = None,
     ) -> RestaurantListResponse:
-        get_authenticated_user_id()
+        user_id = get_authenticated_user_id()
         if (
             price_min is not None
             and price_max is not None
@@ -123,10 +142,11 @@ def create_mcp_server(
         ):
             raise ToolError("price_min cannot exceed price_max")
         with session_factory() as db:
+            user = _load_active_user(db, user_id)
             return search_restaurants(
                 db,
                 search=search,
-                city=city,
+                city=user.city if city is None else city,
                 cuisine=cuisine,
                 vegetarian=vegetarian,
                 min_rating=min_rating,
@@ -187,6 +207,7 @@ def create_mcp_server(
             Field(min_length=1, max_length=16),
         ],
         quantity: Annotated[int, Field(ge=1, le=100)] = 1,
+        max_total: Annotated[int | None, Field(ge=0, le=1_000_000)] = None,
         ctx: Context | None = None,
     ) -> CartRead:
         user_id = get_authenticated_user_id()
@@ -197,6 +218,7 @@ def create_mcp_server(
                     user_id=user_id,
                     dish_id=dish_id,
                     quantity=quantity,
+                    requested_max_total=max_total,
                 )
         except CommerceError as exc:
             _raise_tool_error(exc)
@@ -230,15 +252,50 @@ def create_mcp_server(
         raise AssertionError("unreachable")
 
     @server.tool(
+        name="set_cart_quantity",
+        description=(
+            "Set a dish's exact quantity in the authenticated user's cart. "
+            "Use this for requests such as 'make it two'; first view the cart "
+            "and clarify if the dish is ambiguous."
+        ),
+        structured_output=True,
+    )
+    def set_cart_quantity_tool(
+        dish_id: Annotated[
+            str,
+            Field(min_length=1, max_length=16),
+        ],
+        quantity: Annotated[int, Field(ge=1, le=100)],
+        max_total: Annotated[int | None, Field(ge=0, le=1_000_000)] = None,
+        ctx: Context | None = None,
+    ) -> CartRead:
+        user_id = get_authenticated_user_id()
+        try:
+            with session_factory() as db:
+                return update_cart_item(
+                    db,
+                    user_id=user_id,
+                    dish_id=dish_id,
+                    quantity=quantity,
+                    requested_max_total=max_total,
+                )
+        except CommerceError as exc:
+            _raise_tool_error(exc)
+        raise AssertionError("unreachable")
+
+    @server.tool(
         name="view_cart",
         description="View the authenticated user's cart and backend-calculated subtotal.",
         structured_output=True,
     )
-    def view_cart_tool(ctx: Context | None = None) -> CartRead:
+    def view_cart_tool(
+        max_total: Annotated[int | None, Field(ge=0, le=1_000_000)] = None,
+        ctx: Context | None = None,
+    ) -> CartRead:
         user_id = get_authenticated_user_id()
         try:
             with session_factory() as db:
-                return view_cart(db, user_id)
+                return view_cart(db, user_id, requested_max_total=max_total)
         except CommerceError as exc:
             _raise_tool_error(exc)
         raise AssertionError("unreachable")
@@ -251,12 +308,52 @@ def create_mcp_server(
         ),
         structured_output=True,
     )
-    def preview_order_tool(ctx: Context | None = None) -> ConfirmationPreviewRead:
+    def preview_order_tool(
+        max_total: Annotated[int | None, Field(ge=0, le=1_000_000)] = None,
+        ctx: Context | None = None,
+    ) -> ConfirmationPreviewRead:
         user_id = get_authenticated_user_id()
         try:
             with session_factory() as db:
                 user = _load_active_user(db, user_id)
-                return create_checkout_preview(db, user=user)
+                return create_checkout_preview(
+                    db,
+                    user=user,
+                    requested_max_total=max_total,
+                )
+        except CommerceError as exc:
+            _raise_tool_error(exc)
+        raise AssertionError("unreachable")
+
+    @server.tool(
+        name="confirm_checkout",
+        description=(
+            "Record one explicit checkout approval. For orders over ₹2,000, "
+            "record approval_type='standard' first, then obtain a separate "
+            "user approval and call again with approval_type='high_value'."
+        ),
+        structured_output=True,
+    )
+    def confirm_checkout_tool(
+        confirmation_id: Annotated[
+            str,
+            Field(min_length=1, max_length=128),
+        ],
+        approval_type: Literal["standard", "high_value"],
+        confirmed: bool,
+        ctx: Context | None = None,
+    ) -> ConfirmationPreviewRead:
+        user_id = get_authenticated_user_id()
+        try:
+            with session_factory() as db:
+                _load_active_user(db, user_id)
+                return record_checkout_approval(
+                    db,
+                    user_id=user_id,
+                    confirmation_id=confirmation_id,
+                    approval_type=approval_type,
+                    confirmed=confirmed,
+                )
         except CommerceError as exc:
             _raise_tool_error(exc)
         raise AssertionError("unreachable")
@@ -351,8 +448,10 @@ def create_mcp_server(
         "get_menu",
         "add_to_cart",
         "remove_from_cart",
+        "set_cart_quantity",
         "view_cart",
         "preview_order",
+        "confirm_checkout",
         "place_order",
         "track_order",
         "cancel_order",

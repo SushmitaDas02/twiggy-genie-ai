@@ -69,6 +69,7 @@ api.interceptors.response.use(
 export function getApiErrorMessage(error, fallback = "Something went wrong.") {
   const detail = error?.response?.data?.detail;
   if (typeof detail === "string") return detail;
+  if (detail && typeof detail.message === "string") return detail.message;
   if (Array.isArray(detail)) {
     return detail
       .map((item) => item.msg)

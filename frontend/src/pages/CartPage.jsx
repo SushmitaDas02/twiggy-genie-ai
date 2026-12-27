@@ -8,7 +8,11 @@ import { useAuth } from "../contexts/AuthContext";
 import { useCart } from "../contexts/CartContext";
 import { useToast } from "../contexts/ToastContext";
 import { getApiErrorMessage } from "../services/api";
-import { placeOrder, previewOrder } from "../services/orderService";
+import {
+  confirmCheckout,
+  placeOrder,
+  previewOrder,
+} from "../services/orderService";
 import { formatMoney } from "../utils/format";
 
 export function CartPage() {
@@ -93,7 +97,28 @@ export function CartPage() {
     setWorking(true);
     setPageError("");
     try {
-      const order = await placeOrder(preview.delivery_address);
+      if (preview.requires_high_value_approval && !preview.standard_confirmed) {
+        const updated = await confirmCheckout(
+          preview.confirmation_id,
+          "standard",
+        );
+        setPreview(updated);
+        showToast("Standard approval recorded. Please confirm the high-value order separately.");
+        return;
+      }
+      if (!preview.standard_confirmed) {
+        await confirmCheckout(preview.confirmation_id, "standard");
+      }
+      if (
+        preview.requires_high_value_approval
+        && !preview.high_value_confirmed
+      ) {
+        await confirmCheckout(preview.confirmation_id, "high_value");
+      }
+      const order = await placeOrder(
+        preview.confirmation_id,
+        preview.delivery_address,
+      );
       setPreview(null);
       showToast("Your order has been placed.");
       navigate(`/orders/${encodeURIComponent(order.id)}`, { state: { placed: true } });

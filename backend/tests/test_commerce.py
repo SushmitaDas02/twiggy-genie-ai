@@ -135,6 +135,54 @@ def add_item(client: TestClient, token: str, dish_id: str, quantity: int = 1):
     )
 
 
+def place_order_with_confirmation(
+    client: TestClient,
+    token: str,
+    *,
+    address: str | None = None,
+):
+    headers = auth_header(token)
+    preview = client.post(
+        "/api/orders/preview",
+        headers=headers,
+        json={"address": address} if address else {},
+    )
+    if preview.status_code != 200:
+        return preview
+
+    confirmation_id = preview.json()["confirmation_id"]
+    approval_payload = {
+        "confirmation_id": confirmation_id,
+        "approval_type": "standard",
+        "confirmed": True,
+    }
+    approval = client.post(
+        "/api/orders/confirm",
+        headers=headers,
+        json=approval_payload,
+    )
+    if approval.status_code != 200:
+        return approval
+    if preview.json()["requires_high_value_approval"]:
+        high_value = client.post(
+            "/api/orders/confirm",
+            headers=headers,
+            json={**approval_payload, "approval_type": "high_value"},
+        )
+        if high_value.status_code != 200:
+            return high_value
+
+    return client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "confirmation_id": confirmation_id,
+            "confirmed": True,
+            "address": address,
+        },
+    )
+
+
 def update_profile(client: TestClient, token: str, **fields):
     return client.put(
         "/api/auth/me",
@@ -262,12 +310,21 @@ def test_vegetarian_profile_allows_veg_and_rejects_egg_chicken_and_fish(
     assert vegetarian.status_code == 200
     assert vegetarian.json()["items"][0]["dietary_allowed"] is True
     assert egg.status_code == 409
-    assert "profile diet preference is Vegetarian" in egg.json()["detail"]
-    assert "Egg-containing" in egg.json()["detail"]
+    assert "profile diet preference is Vegetarian" in egg.json()["detail"]["message"]
+    assert "Egg-containing" in egg.json()["detail"]["message"]
+    assert egg.json()["detail"]["rejection"]["code"] == "DIET_CONFLICT"
+    assert len(egg.json()["detail"]["rejection"]["alternatives"]) <= 3
     assert chicken.status_code == 409
-    assert "Non-Vegetarian" in chicken.json()["detail"]
+    assert "Non-Vegetarian" in chicken.json()["detail"]["message"]
+    alternatives = chicken.json()["detail"]["rejection"]["alternatives"]
+    assert alternatives
+    assert all(
+        alternative["veg_type"] == "veg"
+        and alternative["price"] <= 500
+        for alternative in alternatives
+    )
     assert fish.status_code == 409
-    assert "Non-Vegetarian" in fish.json()["detail"]
+    assert "Non-Vegetarian" in fish.json()["detail"]["message"]
     assert [(item["dish_id"], item["quantity"]) for item in cart.json()["items"]] == [
         ("D0001", 1)
     ]
@@ -286,7 +343,7 @@ def test_eggetarian_profile_allows_verified_egg_but_not_nonvegetarian(
     assert egg.status_code == 200
     assert egg.json()["items"][0]["dish_id"] == "D0056"
     assert chicken.status_code == 409
-    assert "Eggetarian" in chicken.json()["detail"]
+    assert "Eggetarian" in chicken.json()["detail"]["message"]
 
 
 def test_unknown_dish_classification_is_rejected(client: TestClient):
@@ -300,7 +357,8 @@ def test_unknown_dish_classification_is_rejected(client: TestClient):
     rejected = add_item(client, token, "D0001")
 
     assert rejected.status_code == 409
-    assert "classification is missing or unverified" in rejected.json()["detail"]
+    assert "classification is missing or unverified" in rejected.json()["detail"]["message"]
+    assert rejected.json()["detail"]["rejection"]["alternatives"]
     assert client.get("/api/cart", headers=auth_header(token)).json()["items"] == []
 
 
@@ -318,9 +376,14 @@ def test_allergen_is_reported_and_blocks_an_eggetarian_dish(client: TestClient):
 
     assert changed.status_code == 200
     assert blocked.status_code == 409
-    assert blocked.json()["detail"] == (
+    assert blocked.json()["detail"]["message"] == (
         "This dish cannot be added because it contains an allergen in your "
         "profile: egg."
+    )
+    assert blocked.json()["detail"]["rejection"]["allergens"] == ["egg"]
+    assert all(
+        "egg" not in alternative["allergens"]
+        for alternative in blocked.json()["detail"]["rejection"]["alternatives"]
     )
     assert cart.json()["items"] == []
 
@@ -338,7 +401,7 @@ def test_jain_profile_requires_verified_vegetarian_jain_compatible_dish(
     assert changed.status_code == 200
     assert allowed.status_code == 200
     assert not_jain_verified.status_code == 409
-    assert "not verified as Jain-compatible" in not_jain_verified.json()["detail"]
+    assert "not verified as Jain-compatible" in not_jain_verified.json()["detail"]["message"]
     assert nonvegetarian.status_code == 409
     assert len(
         client.get("/api/cart", headers=auth_header(token)).json()["items"]
@@ -361,7 +424,7 @@ def test_profile_change_revalidates_existing_cart_before_mutation_and_checkout(
         json={"quantity": 2},
     )
     preview = client.post("/api/orders/preview", headers=headers, json={})
-    placement = client.post("/api/orders", headers=headers, json={})
+    placement = place_order_with_confirmation(client, token)
     unchanged_cart = client.get("/api/cart", headers=headers)
 
     assert cart.status_code == 200
@@ -393,6 +456,149 @@ def test_changing_one_users_diet_does_not_change_another_users_cart(
     assert first_cart["items"][0]["dietary_allowed"] is False
     assert second_cart["items"][0]["dietary_allowed"] is True
     assert second_cart["items"][0]["dish_id"] == "D0001"
+
+
+def test_profile_budget_is_soft_and_requested_max_total_is_enforced(
+    client: TestClient,
+):
+    over_budget_user = create_user(client, "soft-budget@example.com")
+    capped_user = create_user(client, "hard-cap@example.com")
+    over_budget_token = over_budget_user["access_token"]
+    capped_token = capped_user["access_token"]
+    with fastapi_app.state.test_session.begin() as db:
+        db.get(Dish, "D0001").price = 600
+
+    over_budget_add = add_item(client, over_budget_token, "D0001")
+    over_budget_cart = client.get(
+        "/api/cart",
+        headers=auth_header(over_budget_token),
+    ).json()
+    assert over_budget_add.status_code == 200
+    assert over_budget_cart["profile_budget"] == 500
+    assert over_budget_cart["item_subtotal"] == 600
+    assert over_budget_cart["final_total"] == 600
+    assert over_budget_cart["within_budget"] is False
+    assert over_budget_cart["budget_delta"] == 100
+    assert over_budget_cart["items"][0]["over_profile_budget"] is True
+
+    rejected = client.post(
+        "/api/cart/items",
+        headers=auth_header(capped_token),
+        json={"dish_id": "D0001", "quantity": 1, "max_total": 500},
+    )
+    unchanged = client.get("/api/cart", headers=auth_header(capped_token)).json()
+    accepted_with_override = client.post(
+        "/api/cart/items",
+        headers=auth_header(capped_token),
+        json={"dish_id": "D0001", "quantity": 1, "max_total": 600},
+    )
+    preview = client.post(
+        "/api/orders/preview",
+        headers=auth_header(capped_token),
+        json={"max_total": 600},
+    )
+
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"]["code"] == "MAX_TOTAL_EXCEEDED"
+    assert unchanged["items"] == []
+    assert accepted_with_override.status_code == 200
+    assert accepted_with_override.json()["within_budget"] is False
+    assert accepted_with_override.json()["within_requested_cap"] is True
+    assert preview.status_code == 200
+    assert preview.json()["profile_budget"] == 500
+    assert preview.json()["requested_max_total"] == 600
+    assert preview.json()["within_budget"] is False
+    assert preview.json()["within_requested_cap"] is True
+    assert preview.json()["budget_delta"] == 100
+
+
+def test_rest_high_value_order_requires_two_explicit_approvals(
+    client: TestClient,
+):
+    user = create_user(client, "rest-high-value@example.com")
+    token = user["access_token"]
+    with fastapi_app.state.test_session.begin() as db:
+        db.get(Dish, "D0001").price = 2_100
+    assert add_item(client, token, "D0001").status_code == 200
+
+    preview = client.post(
+        "/api/orders/preview",
+        headers=auth_header(token),
+        json={},
+    )
+    confirmation_id = preview.json()["confirmation_id"]
+    approval_endpoint = "/api/orders/confirm"
+    placement = {
+        "confirmation_id": confirmation_id,
+        "confirmed": True,
+    }
+
+    high_first = client.post(
+        approval_endpoint,
+        headers=auth_header(token),
+        json={**placement, "approval_type": "high_value"},
+    )
+    no_approvals = client.post(
+        "/api/orders",
+        headers=auth_header(token),
+        json=placement,
+    )
+    standard = client.post(
+        approval_endpoint,
+        headers=auth_header(token),
+        json={**placement, "approval_type": "standard"},
+    )
+    missing_second = client.post(
+        "/api/orders",
+        headers=auth_header(token),
+        json=placement,
+    )
+    high_value = client.post(
+        approval_endpoint,
+        headers=auth_header(token),
+        json={**placement, "approval_type": "high_value"},
+    )
+    placed = client.post(
+        "/api/orders",
+        headers=auth_header(token),
+        json=placement,
+    )
+
+    assert preview.status_code == 200
+    assert preview.json()["requires_high_value_approval"] is True
+    assert high_first.status_code == 409
+    assert no_approvals.status_code == 409
+    assert standard.status_code == 200
+    assert standard.json()["standard_confirmed"] is True
+    assert standard.json()["high_value_confirmed"] is False
+    assert missing_second.status_code == 409
+    assert high_value.status_code == 200
+    assert high_value.json()["high_value_confirmed"] is True
+    assert placed.status_code == 201
+    assert placed.json()["final_total"] == 2_100
+
+
+def test_rest_order_placement_requires_a_preview_confirmation_id(
+    client: TestClient,
+):
+    token = create_user(client, "confirmation-id-required@example.com")[
+        "access_token"
+    ]
+    assert add_item(client, token, "D0001").status_code == 200
+
+    rejected = client.post(
+        "/api/orders",
+        headers=auth_header(token),
+        json={"confirmed": True},
+    )
+    cart = client.get("/api/cart", headers=auth_header(token)).json()
+    with fastapi_app.state.test_session() as db:
+        order_count = db.scalar(select(Order.id))
+
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"]["code"] == "CONFIRMATION_REQUIRED"
+    assert cart["items"][0]["dish_id"] == "D0001"
+    assert order_count is None
 
 
 def test_multi_restaurant_cart_has_one_combined_checkout_and_order(
@@ -428,11 +634,7 @@ def test_multi_restaurant_cart_has_one_combined_checkout_and_order(
         headers=auth_header(token),
         json={},
     )
-    placed = client.post(
-        "/api/orders",
-        headers=auth_header(token),
-        json={},
-    )
+    placed = place_order_with_confirmation(client, token)
     assert preview.status_code == 200
     assert len(preview.json()["restaurant_groups"]) == 2
     assert sum(
@@ -646,10 +848,10 @@ def test_successful_order_placement_clears_cart_and_snapshots_prices(client: Tes
         headers=headers,
         json={"address": "456 Preview Street"},
     )
-    placed = client.post(
-        "/api/orders",
-        headers=headers,
-        json={"address": "456 Preview Street"},
+    placed = place_order_with_confirmation(
+        client,
+        token,
+        address="456 Preview Street",
     )
     cart = client.get("/api/cart", headers=headers)
 
@@ -693,7 +895,7 @@ def test_order_timestamps_are_utc_and_legacy_sqlite_values_remain_readable(
     headers = auth_header(token)
     assert add_item(client, token, "D0001").status_code == 200
 
-    placed = client.post("/api/orders", headers=headers, json={})
+    placed = place_order_with_confirmation(client, token)
     assert placed.status_code == 201
     assert placed.json()["created_at"] == "2026-12-26T10:00:00Z"
     assert placed.json()["updated_at"] == "2026-12-26T10:00:00Z"
@@ -742,7 +944,7 @@ def test_checkout_recalculates_price_changed_after_cart_addition(client: TestCli
         db.commit()
 
     preview = client.post("/api/orders/preview", headers=headers, json={})
-    placed = client.post("/api/orders", headers=headers, json={})
+    placed = place_order_with_confirmation(client, token)
 
     assert preview.status_code == 200
     assert preview.json()["item_subtotal"] == 400
@@ -756,8 +958,8 @@ def test_duplicate_order_submission_does_not_create_second_order(client: TestCli
     headers = auth_header(token)
     assert add_item(client, token, "D0001").status_code == 200
 
-    first = client.post("/api/orders", headers=headers, json={})
-    second = client.post("/api/orders", headers=headers, json={})
+    first = place_order_with_confirmation(client, token)
+    second = place_order_with_confirmation(client, token)
 
     assert first.status_code == 201
     assert second.status_code == 400
@@ -816,7 +1018,7 @@ def test_list_track_and_cancel_current_users_order(client: TestClient):
     token = create_user(client, "cancel@example.com")["access_token"]
     headers = auth_header(token)
     assert add_item(client, token, "D0001").status_code == 200
-    placed = client.post("/api/orders", headers=headers, json={})
+    placed = place_order_with_confirmation(client, token)
     order_id = placed.json()["id"]
 
     listed = client.get("/api/orders", headers=headers)
@@ -862,7 +1064,7 @@ def test_failed_closed_restaurant_placement_does_not_clear_cart(client: TestClie
         restaurant.is_open = False
         db.commit()
 
-    placed = client.post("/api/orders", headers=headers, json={})
+    placed = place_order_with_confirmation(client, token)
     cart = client.get("/api/cart", headers=headers)
 
     assert placed.status_code == 409
@@ -873,7 +1075,7 @@ def test_valid_and_invalid_status_transitions(client: TestClient):
     token = create_user(client, "status@example.com")["access_token"]
     headers = auth_header(token)
     assert add_item(client, token, "D0001").status_code == 200
-    order_id = client.post("/api/orders", headers=headers, json={}).json()["id"]
+    order_id = place_order_with_confirmation(client, token).json()["id"]
 
     with fastapi_app.state.test_session() as db:
         order = db.scalar(select(Order).where(Order.id == order_id))
@@ -904,10 +1106,9 @@ def test_user_cannot_access_or_cancel_another_users_order(client: TestClient):
     first = create_user(client, "owner@example.com")
     second = create_user(client, "other@example.com")
     assert add_item(client, first["access_token"], "D0001").status_code == 200
-    order_id = client.post(
-        "/api/orders",
-        headers=auth_header(first["access_token"]),
-        json={},
+    order_id = place_order_with_confirmation(
+        client,
+        first["access_token"],
     ).json()["id"]
 
     read = client.get(
@@ -927,7 +1128,7 @@ def test_delivered_order_cannot_be_cancelled(client: TestClient):
     token = create_user(client, "delivered@example.com")["access_token"]
     headers = auth_header(token)
     assert add_item(client, token, "D0001").status_code == 200
-    order_id = client.post("/api/orders", headers=headers, json={}).json()["id"]
+    order_id = place_order_with_confirmation(client, token).json()["id"]
 
     with fastapi_app.state.test_session() as db:
         order = db.scalar(select(Order).where(Order.id == order_id))

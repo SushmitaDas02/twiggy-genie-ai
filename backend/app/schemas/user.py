@@ -1,3 +1,4 @@
+import re
 from enum import Enum
 from typing import Annotated, Self
 
@@ -11,14 +12,58 @@ class Diet(str, Enum):
     EGGETARIAN = "eggetarian"
 
 
+DIET_ALIASES = {
+    "veg": "veg",
+    "vegetarian": "veg",
+    "jain": "jain",
+    "eggetarian": "eggetarian",
+    "eggitarian": "eggetarian",
+    "nonveg": "nonveg",
+    "non-veg": "nonveg",
+    "non veg": "nonveg",
+    "nonvegetarian": "nonveg",
+    "non-vegetarian": "nonveg",
+    "non vegetarian": "nonveg",
+}
+CITY_ALIASES = {
+    "bengaluru": "Bengaluru",
+    "bangalore": "Bengaluru",
+    "chennai": "Chennai",
+    "madras": "Chennai",
+    "delhi": "Delhi",
+    "new delhi": "Delhi",
+    "hyderabad": "Hyderabad",
+    "mumbai": "Mumbai",
+    "bombay": "Mumbai",
+    "pune": "Pune",
+}
+ALLERGEN_ALIASES = {
+    "milk": ("dairy",),
+    "milk_product": ("dairy",),
+    "milk_products": ("dairy",),
+    "eggs": ("egg",),
+    "wheat": ("gluten",),
+    "peanuts": ("peanut",),
+    "soya": ("soy",),
+    "soybean": ("soy",),
+    "soybeans": ("soy",),
+    "shell_fish": ("shellfish",),
+    "tree_nuts": ("tree_nut",),
+    "nut": ("peanut", "tree_nut"),
+    "nuts": ("peanut", "tree_nut"),
+}
+
+
 def normalize_allergens(value: list[str]) -> list[str]:
     normalized = []
     for allergen in value:
-        clean = allergen.strip().casefold()
+        clean = re.sub(r"[\s-]+", "_", allergen.strip().casefold())
         if not clean:
             raise ValueError("Allergen names cannot be empty")
-        if clean not in normalized:
-            normalized.append(clean)
+        canonical_values = ALLERGEN_ALIASES.get(clean, (clean,))
+        for canonical in canonical_values:
+            if canonical not in normalized:
+                normalized.append(canonical)
     return normalized
 
 
@@ -112,7 +157,17 @@ class EvaluationTokenRequest(BaseModel):
         max_length=50,
     )
     city: Annotated[str, Field(min_length=1, max_length=100)]
-    budget: Annotated[float, Field(gt=0, le=1_000_000)]
+    budget: Annotated[float, Field(ge=0, le=1_000_000, allow_inf_nan=False)]
+
+    @field_validator("diet", mode="before")
+    @classmethod
+    def canonicalize_diet(cls, value: str | Diet) -> str:
+        clean = value.value if isinstance(value, Diet) else str(value)
+        normalized = " ".join(clean.strip().casefold().split())
+        canonical = DIET_ALIASES.get(normalized)
+        if canonical is None:
+            raise ValueError("Unsupported diet preference")
+        return canonical
 
     @field_validator("allergens")
     @classmethod
@@ -122,10 +177,11 @@ class EvaluationTokenRequest(BaseModel):
     @field_validator("city")
     @classmethod
     def strip_city(cls, value: str) -> str:
-        clean = value.strip()
-        if not clean:
-            raise ValueError("City cannot be empty")
-        return clean
+        clean = " ".join(value.strip().split())
+        canonical = CITY_ALIASES.get(clean.casefold())
+        if canonical is None:
+            raise ValueError("City is not supported by the Twiggy dataset")
+        return canonical
 
 
 class UserRead(BaseModel):

@@ -29,7 +29,11 @@ def _cart_query():
     )
 
 
-def _cart_to_schema(cart: Cart, user: User) -> CartRead:
+def _cart_to_schema(
+    cart: Cart,
+    user: User,
+    requested_max_total: int | None = None,
+) -> CartRead:
     grouped_items: dict[str, list[CartItemRead]] = {}
     restaurant_names: dict[str, str] = {}
     for item in sorted(
@@ -38,6 +42,7 @@ def _cart_to_schema(cart: Cart, user: User) -> CartRead:
     ):
         restaurant = item.dish.restaurant
         dietary_issue = dietary_restriction_message(user, item.dish)
+        item_subtotal = item.dish.price * item.quantity
         cart_item = CartItemRead(
             dish_id=item.dish_id,
             restaurant_id=restaurant.id,
@@ -45,10 +50,15 @@ def _cart_to_schema(cart: Cart, user: User) -> CartRead:
             name=item.dish.name,
             quantity=item.quantity,
             unit_price=item.dish.price,
-            subtotal=item.dish.price * item.quantity,
+            subtotal=item_subtotal,
             available=restaurant.is_open,
             dietary_allowed=dietary_issue is None,
             dietary_issue=dietary_issue,
+            over_profile_budget=item_subtotal > user.default_budget,
+            over_requested_max_total=(
+                requested_max_total is not None
+                and item_subtotal > requested_max_total
+            ),
         )
         grouped_items.setdefault(restaurant.id, []).append(cart_item)
         restaurant_names[restaurant.id] = restaurant.name
@@ -75,12 +85,25 @@ def _cart_to_schema(cart: Cart, user: User) -> CartRead:
         for group in restaurant_groups
         for item in group.items
     ]
+    item_subtotal = sum(item.subtotal for item in items)
+    final_total = item_subtotal
     return CartRead(
         restaurant_id=primary_group.restaurant_id if primary_group else None,
         restaurant_name=primary_group.restaurant_name if primary_group else None,
         items=items,
         restaurant_groups=restaurant_groups,
-        subtotal=sum(item.subtotal for item in items),
+        subtotal=item_subtotal,
+        item_subtotal=item_subtotal,
+        fees=0,
+        taxes=0,
+        final_total=final_total,
+        profile_budget=user.default_budget,
+        requested_max_total=requested_max_total,
+        within_budget=final_total <= user.default_budget,
+        within_requested_cap=(
+            requested_max_total is None or final_total <= requested_max_total
+        ),
+        budget_delta=final_total - user.default_budget,
     )
 
 
@@ -117,7 +140,12 @@ def _load_dish(db: Session, dish_id: str) -> Dish:
     return dish
 
 
-def view_cart(db: Session, user_id: str) -> CartRead:
+def view_cart(
+    db: Session,
+    user_id: str,
+    *,
+    requested_max_total: int | None = None,
+) -> CartRead:
     user = load_current_dietary_profile(db, user_id)
     cart = _load_cart(db, user_id)
     if cart is None:
@@ -126,8 +154,17 @@ def view_cart(db: Session, user_id: str) -> CartRead:
             restaurant_name=None,
             items=[],
             subtotal=0,
+            item_subtotal=0,
+            fees=0,
+            taxes=0,
+            final_total=0,
+            profile_budget=user.default_budget,
+            requested_max_total=requested_max_total,
+            within_budget=True,
+            within_requested_cap=True,
+            budget_delta=-user.default_budget,
         )
-    return _cart_to_schema(cart, user)
+    return _cart_to_schema(cart, user, requested_max_total)
 
 
 def add_to_cart(
@@ -136,18 +173,45 @@ def add_to_cart(
     user_id: str,
     dish_id: str,
     quantity: int,
+    requested_max_total: int | None = None,
 ) -> CartRead:
     user = load_current_dietary_profile(db, user_id)
     dish = _load_dish(db, dish_id)
-    validate_dish_for_user(user, dish)
     cart = _lock_cart(db, user_id)
+    current_subtotal = 0
     if cart is not None:
         existing_items = db.scalars(
             select(CartItem)
-            .options(joinedload(CartItem.dish))
+            .options(joinedload(CartItem.dish).joinedload(Dish.restaurant))
             .where(CartItem.cart_id == cart.id)
         ).all()
-        validate_cart_items_for_user(user, existing_items)
+        validate_cart_items_for_user(
+            user,
+            existing_items,
+            db=db,
+            requested_max_total=requested_max_total,
+        )
+        current_subtotal = sum(
+            item.quantity * item.dish.price for item in existing_items
+        )
+    validate_dish_for_user(
+        user,
+        dish,
+        db=db,
+        requested_max_total=requested_max_total,
+        current_subtotal=current_subtotal,
+    )
+    proposed_subtotal = current_subtotal + dish.price * quantity
+    if requested_max_total is not None and proposed_subtotal > requested_max_total:
+        raise CommerceError(
+            409,
+            "Cart total exceeds the requested maximum total",
+            code="MAX_TOTAL_EXCEEDED",
+            metadata={
+                "requested_max_total": requested_max_total,
+                "final_total": proposed_subtotal,
+            },
+        )
     if cart is None:
         cart = Cart(user_id=user_id, restaurant_id=dish.restaurant_id)
         db.add(cart)
@@ -177,7 +241,7 @@ def add_to_cart(
     updated = _load_cart(db, user_id)
     if updated is None:
         raise CommerceError(500, "Could not load updated cart")
-    return _cart_to_schema(updated, user)
+    return _cart_to_schema(updated, user, requested_max_total)
 
 
 def update_cart_item(
@@ -186,6 +250,7 @@ def update_cart_item(
     user_id: str,
     dish_id: str,
     quantity: int,
+    requested_max_total: int | None = None,
 ) -> CartRead:
     cart = _lock_cart(db, user_id)
     if cart is None:
@@ -205,10 +270,34 @@ def update_cart_item(
     user = load_current_dietary_profile(db, user_id)
     cart_items = db.scalars(
         select(CartItem)
-        .options(joinedload(CartItem.dish))
+        .options(joinedload(CartItem.dish).joinedload(Dish.restaurant))
         .where(CartItem.cart_id == cart.id)
     ).all()
-    validate_cart_items_for_user(user, cart_items)
+    validate_cart_items_for_user(
+        user,
+        cart_items,
+        db=db,
+        requested_max_total=requested_max_total,
+    )
+    current_subtotal = sum(
+        cart_item.quantity * cart_item.dish.price
+        for cart_item in cart_items
+    )
+    proposed_subtotal = (
+        current_subtotal
+        - item.quantity * item.dish.price
+        + quantity * item.dish.price
+    )
+    if requested_max_total is not None and proposed_subtotal > requested_max_total:
+        raise CommerceError(
+            409,
+            "Cart total exceeds the requested maximum total",
+            code="MAX_TOTAL_EXCEEDED",
+            metadata={
+                "requested_max_total": requested_max_total,
+                "final_total": proposed_subtotal,
+            },
+        )
     item.quantity = quantity
     invalidate_user_confirmations(db, user_id)
     invalidate_agent_pending_checkouts(db, user_id=user_id)
@@ -216,7 +305,7 @@ def update_cart_item(
     updated = _load_cart(db, user_id)
     if updated is None:
         raise CommerceError(500, "Could not load updated cart")
-    return _cart_to_schema(updated, user)
+    return _cart_to_schema(updated, user, requested_max_total)
 
 
 def remove_cart_item(

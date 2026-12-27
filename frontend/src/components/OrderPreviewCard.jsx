@@ -12,6 +12,8 @@ export function OrderPreviewCard({ preview, onConfirm, confirming = false }) {
         items: preview.items || [],
         subtotal: preview.item_subtotal,
       }];
+  const overProfileBudget = preview.within_budget === false;
+  const overRequestedCap = preview.within_requested_cap === false;
   return (
     <section aria-label="Order preview" className="preview-card">
       <div className="flex items-start justify-between gap-3">
@@ -50,9 +52,33 @@ export function OrderPreviewCard({ preview, onConfirm, confirming = false }) {
         <div className="flex justify-between text-muted">
           <span>Delivery</span><span>{formatMoney(preview.delivery_fee)}</span>
         </div>
+        {(preview.taxes || 0) > 0 && (
+          <div className="flex justify-between text-muted">
+            <span>Taxes</span><span>{formatMoney(preview.taxes)}</span>
+          </div>
+        )}
         <div className="flex justify-between border-t border-orange-100 pt-3 text-base font-bold text-ink">
           <span>Total</span><span>{formatMoney(preview.final_total)}</span>
         </div>
+        {overProfileBudget && (
+          <p className="mt-3 rounded-lg bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+            This total is {formatMoney(preview.budget_delta)} over your profile
+            budget of {formatMoney(preview.profile_budget)}. Your profile budget
+            is a soft guide.
+          </p>
+        )}
+        {overRequestedCap && (
+          <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-xs leading-5 text-red-800">
+            This order exceeds your requested maximum of{" "}
+            {formatMoney(preview.requested_max_total)}. Adjust the cart before
+            continuing.
+          </p>
+        )}
+        {preview.requires_high_value_approval && (
+          <p className="mt-3 rounded-lg bg-orange-50 p-3 text-xs leading-5 text-orange-900">
+            Orders above ₹2,000 require a separate second approval.
+          </p>
+        )}
       </div>
       <p className="mt-3 flex items-start gap-2 text-xs leading-5 text-muted">
         <MapPin aria-hidden="true" className="mt-0.5 shrink-0" size={14} />
@@ -61,11 +87,19 @@ export function OrderPreviewCard({ preview, onConfirm, confirming = false }) {
       {onConfirm && (
         <button
           className="button-primary mt-4 w-full"
-          disabled={confirming}
+          disabled={confirming || overRequestedCap}
           onClick={onConfirm}
           type="button"
         >
-          {confirming ? "Confirming…" : "Confirm this order"}
+          {confirming
+            ? "Confirming…"
+            : overRequestedCap
+              ? "Adjust cart to meet the cap"
+              : preview.requires_high_value_approval && preview.standard_confirmed
+                ? "Confirm high-value order"
+                : preview.requires_high_value_approval
+                  ? "Continue to high-value approval"
+                  : "Confirm this order"}
         </button>
       )}
       <p className="mt-2 text-center text-[11px] text-muted">

@@ -4,6 +4,7 @@ import {
   Bot,
   Check,
   CircleStop,
+  Mic,
   MessageSquarePlus,
   ShieldCheck,
   Sparkles,
@@ -17,6 +18,7 @@ import { useAuth } from "../contexts/AuthContext";
 import { useCart } from "../contexts/CartContext";
 import { useGenieConversation } from "../contexts/GenieContext";
 import { useToast } from "../contexts/ToastContext";
+import { useSpeechToText } from "../hooks/useSpeechToText";
 import { getApiErrorMessage } from "../services/api";
 import { sanitizePublicValue, streamChat } from "../services/chatService";
 
@@ -50,6 +52,17 @@ export function GeniePage() {
   const mountedRef = useRef(false);
   const bottomRef = useRef(null);
   const inputRef = useRef(null);
+  const {
+    error: voiceError,
+    listening,
+    supported: speechSupported,
+    toggleListening,
+  } = useSpeechToText({
+    draft,
+    enabled: !streaming,
+    onTranscript: setDraft,
+    onFinal: (text) => void sendMessage(text),
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -141,7 +154,12 @@ export function GeniePage() {
             if (
               mountedRef.current
               && data.trace.status === "success"
-              && ["add_to_cart", "remove_from_cart", "place_order"].includes(data.trace.tool_name)
+              && [
+                "add_to_cart",
+                "remove_from_cart",
+                "set_cart_quantity",
+                "place_order",
+              ].includes(data.trace.tool_name)
             ) {
               void refreshCart().catch((refreshError) => {
                 if (mountedRef.current) {
@@ -312,7 +330,14 @@ export function GeniePage() {
                       {message.preview && (
                         <OrderPreviewCard
                           confirming={confirming || streaming}
-                          onConfirm={message.confirmationRequired ? () => void sendMessage("Confirm order") : undefined}
+                          onConfirm={message.confirmationRequired
+                            ? () => void sendMessage(
+                              message.preview?.requires_high_value_approval
+                              && message.preview?.standard_confirmed
+                                ? "Confirm high-value order"
+                                : "Confirm order",
+                            )
+                            : undefined}
                           preview={message.preview}
                         />
                       )}
@@ -340,6 +365,18 @@ export function GeniePage() {
           rows={1}
           value={draft}
         />
+        {speechSupported && (
+          <button
+            aria-label={listening ? "Stop listening" : "Start voice input"}
+            className={`composer-mic ${listening ? "composer-mic-listening" : ""}`}
+            disabled={streaming}
+            onClick={toggleListening}
+            title={listening ? "Stop listening" : "Start voice input"}
+            type="button"
+          >
+            {listening ? <CircleStop size={19} /> : <Mic size={19} />}
+          </button>
+        )}
         {streaming ? (
           <button
             aria-label="Stop response"
@@ -353,6 +390,9 @@ export function GeniePage() {
           </button>
         )}
       </form>
+      {voiceError && (
+        <p className="voice-input-error" role="status">{voiceError}</p>
+      )}
       <p className="chat-footnote">Genie uses restaurant and menu information from the backend. Please verify allergens with the restaurant.</p>
     </div>
   );

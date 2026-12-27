@@ -238,7 +238,7 @@ def _validate_cart(
         raise CommerceError(400, "Cart is empty")
 
     user = load_current_dietary_profile(db, user_id)
-    validate_cart_items_for_user(user, cart.items)
+    validate_cart_items_for_user(user, cart.items, db=db)
     item_subtotal = 0
     for item in cart.items:
         if not item.dish.restaurant.is_open:
@@ -320,6 +320,7 @@ def preview_order(
     user: User,
     address: str | None,
     for_update: bool = False,
+    requested_max_total: int | None = None,
 ) -> OrderPreviewRead:
     cart, item_subtotal = _validate_cart(
         db,
@@ -345,6 +346,15 @@ def preview_order(
         item_subtotal=item_subtotal,
         delivery_fee=0,
         final_total=item_subtotal,
+        fees=0,
+        taxes=0,
+        profile_budget=user.default_budget,
+        requested_max_total=requested_max_total,
+        within_budget=item_subtotal <= user.default_budget,
+        within_requested_cap=(
+            requested_max_total is None or item_subtotal <= requested_max_total
+        ),
+        budget_delta=item_subtotal - user.default_budget,
     )
 
 

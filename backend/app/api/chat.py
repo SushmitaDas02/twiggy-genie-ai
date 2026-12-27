@@ -1,6 +1,6 @@
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -73,6 +73,10 @@ async def chat(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
     bearer_token: str = Depends(get_bearer_token),
+    eval_trace_header: str | None = Header(
+        default=None,
+        alias="X-Twiggy-Eval",
+    ),
 ) -> ChatResponse:
     settings = get_settings()
     provider = None
@@ -96,6 +100,10 @@ async def chat(
             bearer_token=bearer_token,
             conversation_id=payload.conversation_id,
             message=payload.message,
+            eval_trace_enabled=(
+                eval_trace_header is not None
+                and eval_trace_header.strip().casefold() == "true"
+            ),
         )
     except GeminiConfigurationError as exc:
         raise HTTPException(

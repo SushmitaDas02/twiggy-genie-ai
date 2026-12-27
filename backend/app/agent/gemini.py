@@ -86,7 +86,10 @@ class GeminiProvider:
             )
             text_parts: list[str] = []
             function_calls: dict[tuple[int, int, str], dict[str, Any]] = {}
+            usage_metadata = None
             async for chunk in stream:
+                if chunk.usage_metadata is not None:
+                    usage_metadata = chunk.usage_metadata
                 for candidate_index, candidate in enumerate(
                     chunk.candidates or []
                 ):
@@ -142,7 +145,8 @@ class GeminiProvider:
                             parts=parts,
                         )
                     )
-                ]
+                ],
+                usage_metadata=usage_metadata,
             )
 
         try:

@@ -3,6 +3,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from sqlalchemy import create_engine, inspect
+from sqlalchemy.schema import CreateTable
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -497,6 +498,124 @@ def ensure_order_lifecycle_schema(target_engine=engine) -> None:
             )
 
 
+def ensure_checkout_confirmation_schema(target_engine=engine) -> None:
+    """Add budget-cap and approval state to existing checkout confirmations."""
+    dialect = target_engine.dialect.name
+    with target_engine.begin() as connection:
+        if dialect == "sqlite":
+            columns = _table_columns(connection, "checkout_confirmations")
+            additions = {
+                "requested_max_total": "INTEGER",
+                "standard_confirmed": "BOOLEAN NOT NULL DEFAULT 0",
+                "high_value_confirmed": "BOOLEAN NOT NULL DEFAULT 0",
+            }
+            for name, definition in additions.items():
+                if columns and name not in columns:
+                    connection.exec_driver_sql(
+                        f'ALTER TABLE "checkout_confirmations" '
+                        f'ADD COLUMN "{name}" {definition}'
+                    )
+        elif dialect == "postgresql":
+            columns = {
+                column["name"]
+                for column in inspect(connection).get_columns(
+                    "checkout_confirmations"
+                )
+            }
+            additions = {
+                "requested_max_total": "INTEGER",
+                "standard_confirmed": "BOOLEAN NOT NULL DEFAULT FALSE",
+                "high_value_confirmed": "BOOLEAN NOT NULL DEFAULT FALSE",
+            }
+            for name, definition in additions.items():
+                if columns and name not in columns:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE checkout_confirmations "
+                        f"ADD COLUMN {name} {definition}"
+                    )
+        else:
+            raise RuntimeError(
+                "Checkout confirmation schema migration does not support "
+                f"{dialect}"
+            )
+
+
+def ensure_user_budget_schema(target_engine=engine) -> None:
+    """Allow zero-budget evaluation profiles on existing SQLite/PostgreSQL DBs."""
+    dialect = target_engine.dialect.name
+    with target_engine.connect() as connection:
+        if dialect == "sqlite":
+            row = connection.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'users'"
+            ).first()
+            if row is None or "default_budget > 0" not in row[0]:
+                return
+
+            from app.models.user import User
+
+            connection.commit()
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            connection.commit()
+            try:
+                with connection.begin():
+                    create_sql = str(
+                        CreateTable(User.__table__).compile(
+                            dialect=connection.dialect
+                        )
+                    )
+                    create_sql = create_sql.replace(
+                        "CREATE TABLE users (",
+                        "CREATE TABLE users_budget_migrating (",
+                        1,
+                    )
+                    connection.exec_driver_sql(create_sql)
+                    column_names = ", ".join(
+                        f'"{column.name}"' for column in User.__table__.columns
+                    )
+                    connection.exec_driver_sql(
+                        f"INSERT INTO users_budget_migrating ({column_names}) "
+                        f"SELECT {column_names} FROM users"
+                    )
+                    connection.exec_driver_sql("DROP TABLE users")
+                    connection.exec_driver_sql(
+                        "ALTER TABLE users_budget_migrating RENAME TO users"
+                    )
+                    for index in User.__table__.indexes:
+                        index.create(connection, checkfirst=True)
+            finally:
+                connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+                connection.commit()
+        elif dialect == "postgresql":
+            constraints = inspect(connection).get_check_constraints("users")
+            budget_constraint = next(
+                (
+                    item
+                    for item in constraints
+                    if item["name"] == "ck_users_default_budget_positive"
+                ),
+                None,
+            )
+            if budget_constraint is None:
+                return
+            if ">=" in budget_constraint["sqltext"]:
+                return
+            with connection.begin():
+                connection.exec_driver_sql(
+                    "ALTER TABLE users DROP CONSTRAINT "
+                    "ck_users_default_budget_positive"
+                )
+                connection.exec_driver_sql(
+                    "ALTER TABLE users ADD CONSTRAINT "
+                    "ck_users_default_budget_positive "
+                    "CHECK (default_budget >= 0)"
+                )
+        else:
+            raise RuntimeError(
+                f"User budget schema migration does not support {dialect}"
+            )
+
+
 def initialize_database(target_engine=engine) -> None:
     ensure_sqlite_commerce_schema(target_engine)
     ensure_agent_schema(target_engine)
@@ -504,6 +623,8 @@ def initialize_database(target_engine=engine) -> None:
     ensure_pending_claim_schema(target_engine)
     ensure_multi_restaurant_schema(target_engine)
     ensure_order_lifecycle_schema(target_engine)
+    ensure_user_budget_schema(target_engine)
+    ensure_checkout_confirmation_schema(target_engine)
 
 
 def get_db() -> Iterator[Session]:
