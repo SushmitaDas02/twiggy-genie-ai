@@ -13,17 +13,17 @@ export async function addCartItem(dishId, quantity = 1) {
   return data;
 }
 
-export async function updateCartItem(dishId, quantity) {
+export async function updateCartItem(itemId, quantity) {
   const { data } = await api.patch(
-    `/api/cart/items/${encodeURIComponent(dishId)}`,
+    `/api/cart/items/${encodeURIComponent(itemId)}`,
     { quantity },
   );
   return data;
 }
 
-export async function removeCartItem(dishId) {
+export async function removeCartItem(itemId) {
   const { data } = await api.delete(
-    `/api/cart/items/${encodeURIComponent(dishId)}`,
+    `/api/cart/items/${encodeURIComponent(itemId)}`,
   );
   return data;
 }

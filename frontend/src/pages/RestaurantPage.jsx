@@ -15,7 +15,8 @@ import { getMenu, getRestaurant } from "../services/restaurantService";
 const DIET_FILTERS = [
   { value: "", label: "Everything" },
   { value: "veg", label: "Vegetarian" },
-  { value: "egg", label: "Egg" },
+  { value: "jain", label: "Jain" },
+  { value: "eggetarian", label: "Eggetarian" },
   { value: "nonveg", label: "Non-veg" },
 ];
 
@@ -42,7 +43,7 @@ export function RestaurantPage() {
     ])
       .then(([restaurantData, menu]) => {
         setRestaurant(restaurantData);
-        setDishes(menu);
+        setDishes(menu.items);
       })
       .catch((requestError) => {
         if (requestError.name === "CanceledError" || requestError.name === "AbortError") return;
@@ -71,7 +72,11 @@ export function RestaurantPage() {
   }
 
   const visibleDishes = filter
-    ? dishes.filter((dish) => dish.veg_type === filter)
+    ? dishes.filter((dish) => {
+      if (filter === "jain") return dish.jain_friendly;
+      if (filter === "eggetarian") return ["veg", "egg"].includes(dish.veg_type);
+      return dish.veg_type === filter;
+    })
     : dishes;
 
   if (loading) {
@@ -96,6 +101,9 @@ export function RestaurantPage() {
             <span className={`open-pill ${restaurant.is_open ? "open-pill-live" : "open-pill-closed"}`}>
               <span className="status-dot" /> {restaurant.is_open ? "Open now" : "Closed"}
             </span>
+            <span className={`open-pill ${restaurant.accepting_orders ? "open-pill-live" : "open-pill-closed"}`}>
+              {restaurant.accepting_orders ? "Accepting orders" : "Not accepting orders"}
+            </span>
             <span className="rating-badge"><Star className="fill-current" size={13} /> {Number(restaurant.rating).toFixed(1)}</span>
           </div>
           <h1>{restaurant.name}</h1>
@@ -104,6 +112,7 @@ export function RestaurantPage() {
             <span><MapPin size={15} /> {restaurant.city}</span>
             <span>{restaurant.cuisine}</span>
             <span><Clock3 size={15} /> {restaurant.open_hours}</span>
+            {restaurant.eta_minutes != null && <span><Clock3 size={15} /> {restaurant.eta_minutes} min ETA</span>}
           </div>
         </div>
       </section>
@@ -128,9 +137,9 @@ export function RestaurantPage() {
             ))}
           </div>
         </div>
-        {!restaurant.is_open && (
+        {!restaurant.accepting_orders && (
           <div className="notice-banner">
-            This restaurant is closed right now. You can browse the menu, but items cannot be added.
+            This restaurant is not accepting orders right now. You can browse the menu, but items cannot be added.
           </div>
         )}
         {visibleDishes.length ? (
@@ -141,6 +150,7 @@ export function RestaurantPage() {
                 dish={dish}
                 key={dish.id}
                 onAdd={handleAdd}
+                acceptingOrders={restaurant.accepting_orders}
               />
             ))}
           </div>

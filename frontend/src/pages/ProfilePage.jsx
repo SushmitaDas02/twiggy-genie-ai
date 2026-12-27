@@ -3,9 +3,11 @@ import { CircleUserRound, Save } from "lucide-react";
 
 import { ErrorState } from "../components/Feedback";
 import { useAuth } from "../contexts/AuthContext";
+import { useGenieConversation } from "../contexts/GenieContext";
 import { useToast } from "../contexts/ToastContext";
 import { getApiErrorMessage } from "../services/api";
 import { updateProfile } from "../services/authService";
+import { SUPPORTED_CITIES } from "../utils/cities";
 
 const DIETS = [
   ["veg", "Vegetarian"],
@@ -16,6 +18,7 @@ const DIETS = [
 
 export function ProfilePage() {
   const { user, setUser } = useAuth();
+  const { resetConversation } = useGenieConversation();
   const { showToast } = useToast();
   const [form, setForm] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -43,6 +46,7 @@ export function ProfilePage() {
     setSaving(true);
     setError("");
     try {
+      const cityChanged = form.city !== user.city;
       const updated = await updateProfile({
         name: form.name.trim(),
         email: form.email.trim(),
@@ -52,8 +56,13 @@ export function ProfilePage() {
         allergens: form.allergens.split(",").map((item) => item.trim()).filter(Boolean),
         budget: Number(form.budget),
       });
+      if (cityChanged) resetConversation();
       setUser(updated);
-      showToast("Your profile has been saved.");
+      showToast(
+        cityChanged
+          ? "Profile saved. Your active chat was cleared for the new city."
+          : "Your profile has been saved.",
+      );
     } catch (requestError) {
       setError(getApiErrorMessage(requestError, "Your profile couldn’t be saved."));
     } finally {
@@ -84,7 +93,21 @@ export function ProfilePage() {
             <label className="form-field" htmlFor="profile-name"><span>Name</span><input id="profile-name" onChange={update("name")} required value={form.name} /></label>
             <label className="form-field" htmlFor="profile-email"><span>Email</span><input autoComplete="email" id="profile-email" onChange={update("email")} required type="email" value={form.email} /></label>
             <label className="form-field span-two" htmlFor="profile-address"><span>Delivery address</span><textarea id="profile-address" maxLength={500} onChange={update("address")} required rows={3} value={form.address} /></label>
-            <label className="form-field" htmlFor="profile-city"><span>City</span><input id="profile-city" onChange={update("city")} required value={form.city} /></label>
+            <div className="form-field">
+              <label htmlFor="profile-city">City</label>
+              <select
+                aria-describedby="profile-city-help"
+                id="profile-city"
+                onChange={update("city")}
+                required
+                value={form.city}
+              >
+                {SUPPORTED_CITIES.map((city) => <option key={city} value={city}>{city}</option>)}
+              </select>
+              <small className="text-xs leading-5 text-muted" id="profile-city-help">
+                Choices match the cities in our current restaurant dataset and ETA map; this keeps menus and estimates grounded in supported locations.
+              </small>
+            </div>
           </div>
         </section>
         <section className="border-t border-stone-100">

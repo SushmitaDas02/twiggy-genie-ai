@@ -10,12 +10,12 @@ import { TOKEN_STORAGE_KEY } from "../services/api";
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
-  const [token, setToken] = useState(() => sessionStorage.getItem(TOKEN_STORAGE_KEY));
+  const [token, setToken] = useState(() => localStorage.getItem(TOKEN_STORAGE_KEY));
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(Boolean(token));
 
   const clearSession = useCallback(() => {
-    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
     setToken(null);
     setUser(null);
     setLoading(false);
@@ -53,7 +53,7 @@ export function AuthProvider({ children }) {
   }, [token]);
 
   const establishSession = useCallback((response) => {
-    sessionStorage.setItem(TOKEN_STORAGE_KEY, response.access_token);
+    localStorage.setItem(TOKEN_STORAGE_KEY, response.access_token);
     setToken(response.access_token);
     setUser(response.user);
   }, []);

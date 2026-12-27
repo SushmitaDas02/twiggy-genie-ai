@@ -38,7 +38,7 @@ export function normalizeApiBaseUrl(value) {
 const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim();
 export const API_BASE_URL = normalizeApiBaseUrl(
   configuredApiBaseUrl ||
-    (import.meta.env.DEV ? DEFAULT_DEV_API_BASE_URL : window.location.origin),
+    (import.meta.env.DEV ? DEFAULT_DEV_API_BASE_URL : ""),
 );
 
 export const api = axios.create({
@@ -48,7 +48,7 @@ export const api = axios.create({
 });
 
 api.interceptors.request.use((config) => {
-  const token = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  const token = localStorage.getItem(TOKEN_STORAGE_KEY);
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
@@ -59,7 +59,7 @@ api.interceptors.response.use(
   (response) => response,
   (error) => {
     if (error.response?.status === 401) {
-      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
       window.dispatchEvent(new Event("twiggy:session-expired"));
     }
     return Promise.reject(error);
@@ -80,6 +80,6 @@ export function getApiErrorMessage(error, fallback = "Something went wrong.") {
 }
 
 export function notifyUnauthorized() {
-  sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  localStorage.removeItem(TOKEN_STORAGE_KEY);
   window.dispatchEvent(new Event("twiggy:session-expired"));
 }

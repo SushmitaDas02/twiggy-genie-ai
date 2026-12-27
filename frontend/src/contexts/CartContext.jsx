@@ -11,9 +11,7 @@ import { useAuth } from "./AuthContext";
 
 const EMPTY_CART = {
   restaurant_id: null,
-  restaurant_name: null,
   items: [],
-  restaurant_groups: [],
   subtotal: 0,
 };
 const CartContext = createContext(null);
@@ -78,14 +76,14 @@ export function CartProvider({ children }) {
     return current;
   }, []);
 
-  const changeQuantity = useCallback(async (dishId, quantity) => {
-    const current = await updateCartItem(dishId, quantity);
+  const changeQuantity = useCallback(async (itemId, quantity) => {
+    const current = await updateCartItem(itemId, quantity);
     setCart(current);
     return current;
   }, []);
 
-  const removeItem = useCallback(async (dishId) => {
-    const current = await removeCartItem(dishId);
+  const removeItem = useCallback(async (itemId) => {
+    const current = await removeCartItem(itemId);
     setCart(current);
     return current;
   }, []);

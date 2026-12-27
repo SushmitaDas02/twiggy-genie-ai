@@ -1,9 +1,13 @@
-from sqlalchemy import Float, ForeignKey, Integer, String
+from sqlalchemy import Boolean, Float, ForeignKey, Integer, String
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
+from typing import TYPE_CHECKING
 
 from app.database import Base
+
+if TYPE_CHECKING:
+    from app.models.restaurant import Restaurant
 
 
 class Dish(Base):
@@ -28,7 +32,8 @@ class Dish(Base):
     price: Mapped[int] = mapped_column(Integer, nullable=False)
     prep_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
     rating: Mapped[float] = mapped_column(Float, nullable=False)
+    is_available: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, index=True
+    )
 
     restaurant: Mapped["Restaurant"] = relationship(back_populates="dishes")
-    cart_items: Mapped[list["CartItem"]] = relationship(back_populates="dish")
-    order_items: Mapped[list["OrderItem"]] = relationship(back_populates="dish")

@@ -1,4 +1,4 @@
-import { ArrowUpRight, MapPin, Star } from "lucide-react";
+import { ArrowUpRight, Clock3, MapPin, Star } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { FoodArtwork } from "./FoodArtwork";
@@ -14,9 +14,9 @@ export function RestaurantCard({ restaurant }) {
       >
         <div className="relative">
           <FoodArtwork name={restaurant.name} />
-          <span className={`open-pill ${restaurant.is_open ? "open-pill-live" : "open-pill-closed"}`}>
+          <span className={`open-pill ${restaurant.accepting_orders ? "open-pill-live" : "open-pill-closed"}`}>
             <span className="status-dot" />
-            {restaurant.is_open ? "Open now" : "Closed"}
+            {restaurant.accepting_orders ? "Accepting orders" : "Not accepting orders"}
           </span>
           <span className="art-arrow"><ArrowUpRight aria-hidden="true" size={17} /></span>
         </div>
@@ -37,6 +37,11 @@ export function RestaurantCard({ restaurant }) {
               {restaurant.city}
             </span>
             <span>{priceBandLabel(restaurant.price_band)}</span>
+            {restaurant.eta_minutes != null && (
+              <span className="inline-flex items-center gap-1">
+                <Clock3 aria-hidden="true" size={13} /> {restaurant.eta_minutes} min
+              </span>
+            )}
           </div>
         </div>
       </Link>

@@ -1,20 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowRight, Check, PackageCheck, RefreshCw } from "lucide-react";
+import { ArrowRight, PackageCheck, RefreshCw } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 
 import { EmptyState, ErrorState } from "../components/Feedback";
 import { InlineLoader } from "../components/LoadingSkeleton";
+import { LiveOrderProgress } from "../components/LiveOrderProgress";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../contexts/ToastContext";
 import { getApiErrorMessage } from "../services/api";
-import { cancelOrder, getOrder, listOrders, trackOrder } from "../services/orderService";
+import { cancelOrder, getOrder, listOrders } from "../services/orderService";
 import { formatDate, formatMoney } from "../utils/format";
 
 function getRestaurantGroups(order) {
-  if (order.restaurant_groups?.length) return order.restaurant_groups;
   return [{
     restaurant_id: order.restaurant_id || "restaurant",
-    restaurant_name: order.restaurant_name,
+    restaurant_name: order.restaurant_name || `Restaurant ${order.restaurant_id || ""}`,
     items: order.items || [],
     subtotal: order.item_subtotal,
   }];
@@ -34,7 +34,7 @@ export function OrdersPage() {
     setError("");
     try {
       const result = await listOrders();
-      setOrders(result.items);
+      setOrders(result);
     } catch (requestError) {
       const message = getApiErrorMessage(requestError, "Your orders couldn’t be loaded.");
       setError(message);
@@ -100,7 +100,7 @@ export function OrdersPage() {
                   )}
                   <p className="mt-1 text-xs text-muted">Placed {formatDate(order.created_at)} · {order.items.length} {order.items.length === 1 ? "item" : "items"}</p>
                   <p className="mt-2 line-clamp-1 text-sm text-muted">
-                    {order.items.map((item) => `${item.quantity} × ${item.name}`).join(", ")}
+                    {order.items.map((item) => `${item.quantity} × ${item.dish_name}`).join(", ")}
                   </p>
                 </div>
                 <div className="order-card-end">
@@ -130,19 +130,21 @@ export function OrderDetailPage() {
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState("");
 
+  const updateTrackedOrder = useCallback((updated) => {
+    setOrder(updated);
+    setTracking(updated);
+  }, []);
+
   const loadOrder = useCallback(async (quiet = false) => {
     const sequence = ++requestSequence.current;
     if (quiet) setRefreshing(true);
     else setLoading(true);
     setError("");
     try {
-      const [orderData, statusData] = await Promise.all([
-        getOrder(orderId),
-        trackOrder(orderId),
-      ]);
+      const orderData = await getOrder(orderId);
       if (sequence !== requestSequence.current) return;
       setOrder(orderData);
-      setTracking(statusData);
+      setTracking(orderData);
     } catch (requestError) {
       if (sequence !== requestSequence.current) return;
       setError(getApiErrorMessage(requestError, "This order couldn’t be loaded."));
@@ -171,22 +173,14 @@ export function OrderDetailPage() {
     };
   }, [loadOrder]);
 
-  const lifecycle = tracking?.lifecycle ?? order?.lifecycle;
   const currentStatus = tracking?.status ?? order?.status;
-  const isCancelled = lifecycle?.is_cancelled ?? currentStatus === "CANCELLED";
-
   async function handleCancel() {
     if (cancelling || !window.confirm("Cancel this order? The restaurant’s current status will be checked.")) return;
     setCancelling(true);
     try {
       const updated = await cancelOrder(order.id);
       setOrder(updated);
-      setTracking({
-        order_id: updated.id,
-        status: updated.status,
-        updated_at: updated.updated_at,
-        lifecycle: updated.lifecycle,
-      });
+      setTracking(updated);
       showToast("The order was cancelled.");
     } catch (requestError) {
       showToast(getApiErrorMessage(requestError, "This order can’t be cancelled now."), "error");
@@ -211,12 +205,7 @@ export function OrderDetailPage() {
           <div className="page-title-row">
             <div>
               <p className="eyebrow">Order details</p>
-              <h1>{restaurantGroups.length > 1 ? "Combined order" : order.restaurant_name}</h1>
-              {restaurantGroups.length > 1 && (
-                <p className="mt-2 text-sm text-muted">
-                  From {restaurantGroups.map((group) => group.restaurant_name).join(", ")}
-                </p>
-              )}
+              <h1>{restaurantGroups[0].restaurant_name}</h1>
               <p className="mt-2 text-sm text-muted">Order placed {formatDate(order.created_at)} · #{order.id.slice(0, 8)}</p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -230,71 +219,18 @@ export function OrderDetailPage() {
             </div>
           </div>
 
-          {isCancelled ? (
-            <section className="timeline-card">
-              <div className="timeline-cancelled">
-                <PackageCheck size={19} />
-                {lifecycle?.current_status_description || "This order was cancelled."}
-              </div>
-            </section>
-          ) : (
-            <section aria-label="Order progress" className="timeline-card">
-              {lifecycle ? (
-                <>
-                  <div className="timeline-list">
-                    {lifecycle.stages.map((stage, index) => (
-                      <div
-                        aria-current={stage.is_current ? "step" : undefined}
-                        className={[
-                          "timeline-step",
-                          stage.is_completed ? "timeline-step-done" : "",
-                          stage.is_current ? "timeline-step-current" : "",
-                          !stage.is_completed && !stage.is_current ? "timeline-step-pending" : "",
-                        ].filter(Boolean).join(" ")}
-                        key={stage.status}
-                      >
-                        <span className="timeline-marker">
-                          {stage.is_completed ? <Check aria-label="Completed" size={15} /> : index + 1}
-                        </span>
-                        <span className="timeline-copy">
-                          <strong>{stage.title}</strong>
-                          <small>{stage.description}</small>
-                          <small className="timeline-stage-time">
-                            {stage.occurred_at
-                              ? formatDate(stage.occurred_at)
-                              : stage.is_completed
-                                ? "Timestamp unavailable"
-                                : "Pending"}
-                          </small>
-                        </span>
-                        {index < lifecycle.stages.length - 1 && <span className="timeline-connector" />}
-                      </div>
-                    ))}
-                  </div>
-                  <p className="mt-4 text-sm text-ink">
-                    {lifecycle.current_status_description}
-                  </p>
-                  {lifecycle.next_expected_stage && (
-                    <p className="mt-1 text-xs text-muted">
-                      Next: {lifecycle.stages.find(
-                        (stage) => stage.status === lifecycle.next_expected_stage,
-                      )?.title || lifecycle.next_expected_stage}
-                    </p>
-                  )}
-                </>
-              ) : (
-                <p className="text-sm text-muted">Order tracking details are unavailable.</p>
-              )}
-              <p className="mt-4 text-xs text-muted">
-                Status reflects the backend. Refresh manually to check for updates; this page does not display live GPS tracking.
-                {lastUpdatedAt ? ` Last updated ${formatDate(lastUpdatedAt)}.` : ""}
-              </p>
-            </section>
-          )}
+          <LiveOrderProgress
+            initialOrder={order}
+            onOrderUpdate={updateTrackedOrder}
+          />
+          <p className="text-xs text-muted">
+            Status updates follow the order lifecycle; this is not live GPS tracking.
+            {lastUpdatedAt ? ` Last updated ${formatDate(lastUpdatedAt)}.` : ""}
+          </p>
 
           <div className="order-detail-grid">
             <section className="order-detail-card">
-              <h2 className="text-lg font-bold text-ink">Items by restaurant</h2>
+              <h2 className="text-lg font-bold text-ink">Order items</h2>
               <div className="mt-4 space-y-5">
                 {restaurantGroups.map((group) => (
                   <section key={group.restaurant_id}>
@@ -304,8 +240,8 @@ export function OrderDetailPage() {
                     </div>
                     <div className="divide-y divide-stone-100">
                       {group.items.map((item, index) => (
-                        <div className="flex justify-between gap-4 py-3 text-sm" key={`${item.dish_id || item.name}-${index}`}>
-                          <span className="text-ink">{item.quantity} × {item.name}</span>
+                        <div className="flex justify-between gap-4 py-3 text-sm" key={`${item.dish_id || item.dish_name}-${index}`}>
+                          <span className="text-ink">{item.quantity} × {item.dish_name}</span>
                           <span className="font-medium text-ink">{formatMoney(item.subtotal)}</span>
                         </div>
                       ))}

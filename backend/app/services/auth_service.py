@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.core.security import create_access_token, hash_password
 from app.models.user import User
+from app.services.delivery_service import resolve_coordinates
 from app.schemas.user import EvaluationTokenRequest, UserSignup
 
 
@@ -19,7 +20,10 @@ def create_user(
     diet: str,
     allergens: list[str],
     budget: float,
+    lat: float | None = None,
+    lng: float | None = None,
 ) -> User:
+    lat, lng = resolve_coordinates(city, lat, lng)
     user = User(
         id=str(uuid4()),
         name=name,
@@ -27,6 +31,8 @@ def create_user(
         password_hash=hash_password(password),
         address=address,
         city=city,
+        lat=lat,
+        lng=lng,
         diet=diet,
         allergens=allergens,
         default_budget=budget,
@@ -48,6 +54,8 @@ def register_user(db: Session, payload: UserSignup) -> User:
         diet=payload.diet.value,
         allergens=payload.allergens,
         budget=payload.budget,
+        lat=payload.lat,
+        lng=payload.lng,
     )
 
 
@@ -62,9 +70,11 @@ def create_evaluation_user(
         email=f"evaluation-{identity.hex}@eval.twiggy.invalid",
         password=secrets.token_urlsafe(48),
         address="Evaluation address",
-        city=payload.city,
+        city=payload.city or "Bengaluru",
         diet=payload.diet.value,
         allergens=payload.allergens,
-        budget=payload.budget,
+        budget=payload.budget or 2000,
+        lat=payload.lat,
+        lng=payload.lng,
     )
     return user, create_access_token(user.id)

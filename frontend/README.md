@@ -16,19 +16,20 @@ npm run dev
 `VITE_API_BASE_URL` is optional in development and defaults to
 `http://127.0.0.1:8000`. Vite proxies `/api` requests there; if the backend is
 offline, the UI remains mounted and displays the relevant API error state.
-Set `VITE_API_BASE_URL` in `.env` to use a different backend origin. To run the
-client tests and production build:
+Production builds require an explicit `VITE_API_BASE_URL`; set it to the public
+Render backend origin in Vercel's project environment. Set it in `.env` to use
+a different backend origin during development. To run the client tests and
+production build:
 
 ```powershell
 npm test
 npm run build
 ```
 
-For deployment, serve the SPA and `/api` on the same origin through a reverse
-proxy, or configure a narrowly scoped CORS policy in the API deployment. The
-backend intentionally does not enable permissive CORS. `VITE_` variables are
-public build-time values; never place Gemini keys, JWT signing secrets, or
-other credentials in them.
+For deployment, host the SPA on Vercel and the FastAPI API (including its MCP
+endpoint) on Render. Configure the backend's `CORS_ALLOWED_ORIGINS` with the
+exact Vercel origin. `VITE_` variables are public build-time values; never place
+Gemini keys, JWT signing secrets, or other credentials in them.
 
 ## App screens and API integration
 

@@ -1,7 +1,11 @@
 from sqlalchemy import Boolean, Float, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from typing import TYPE_CHECKING
 
 from app.database import Base
+
+if TYPE_CHECKING:
+    from app.models.dish import Dish
 
 
 class Restaurant(Base):
@@ -22,9 +26,4 @@ class Restaurant(Base):
     dishes: Mapped[list["Dish"]] = relationship(
         back_populates="restaurant",
         cascade="all, delete-orphan",
-    )
-    carts: Mapped[list["Cart"]] = relationship(back_populates="restaurant")
-    orders: Mapped[list["Order"]] = relationship(back_populates="restaurant")
-    checkout_confirmations: Mapped[list["CheckoutConfirmation"]] = relationship(
-        back_populates="restaurant"
     )

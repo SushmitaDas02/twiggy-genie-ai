@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, Index, String
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import JSON
 
 from app.database import Base
@@ -15,7 +15,7 @@ class User(Base):
             "diet IN ('veg', 'nonveg', 'jain', 'eggetarian')",
             name="ck_users_diet",
         ),
-        CheckConstraint("default_budget >= 0", name="ck_users_default_budget_positive"),
+        CheckConstraint("default_budget > 0", name="ck_users_default_budget_positive"),
         Index("ix_users_city_diet", "city", "diet"),
     )
 
@@ -25,6 +25,8 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(512), nullable=False)
     address: Mapped[str] = mapped_column(String(500), nullable=False)
     city: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lng: Mapped[float | None] = mapped_column(Float, nullable=True)
     diet: Mapped[str] = mapped_column(String(16), nullable=False)
     allergens: Mapped[list[str]] = mapped_column(
         JSON().with_variant(JSONB, "postgresql"),
@@ -43,23 +45,4 @@ class User(Base):
         nullable=False,
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
-    )
-
-    cart: Mapped["Cart | None"] = relationship(
-        back_populates="user",
-        uselist=False,
-        cascade="all, delete-orphan",
-    )
-    orders: Mapped[list["Order"]] = relationship(back_populates="user")
-    checkout_confirmations: Mapped[list["CheckoutConfirmation"]] = relationship(
-        back_populates="user",
-        cascade="all, delete-orphan",
-    )
-    conversations: Mapped[list["Conversation"]] = relationship(
-        back_populates="user",
-        cascade="all, delete-orphan",
-    )
-    pending_checkouts: Mapped[list["PendingCheckout"]] = relationship(
-        back_populates="user",
-        cascade="all, delete-orphan",
     )

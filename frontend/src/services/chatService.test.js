@@ -59,7 +59,7 @@ describe("chat streaming service", () => {
   });
 
   it("sends authenticated chat requests and consumes the SSE response", async () => {
-    sessionStorage.setItem(TOKEN_STORAGE_KEY, "test-session-token");
+    localStorage.setItem(TOKEN_STORAGE_KEY, "test-session-token");
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,

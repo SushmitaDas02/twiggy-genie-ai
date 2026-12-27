@@ -30,6 +30,11 @@ vi.mock("../services/chatService", async (importOriginal) => {
   return { ...actual, streamChat: vi.fn() };
 });
 
+vi.mock("../services/orderService", () => ({
+  streamOrderEvents: vi.fn(() => new Promise(() => {})),
+  trackOrder: vi.fn(),
+}));
+
 function emit(onEvent, event, data) {
   onEvent(event, data);
 }
@@ -44,7 +49,7 @@ describe("Genie chat", () => {
     refreshCartMock.mockResolvedValue(undefined);
   });
 
-  it("streams speech to the input and auto-sends the final transcript", async () => {
+  it("leaves the recognized transcript in the composer until the user sends it", async () => {
     const instances = [];
     class FakeSpeechRecognition {
       constructor() {
@@ -76,6 +81,8 @@ describe("Genie chat", () => {
       </MemoryRouter>,
     );
 
+    const messageInput = screen.getByRole("textbox", { name: "Message Genie" });
+    expect(messageInput).toHaveAttribute("placeholder", "Type a message...");
     const micButton = screen.getByRole("button", { name: "Start voice input" });
     fireEvent.click(micButton);
     expect(screen.getByRole("button", { name: "Stop listening" })).toBeInTheDocument();
@@ -90,18 +97,25 @@ describe("Genie chat", () => {
         }],
       });
     });
-    expect(screen.getByRole("textbox", { name: "Message Genie" })).toHaveValue(
-      "Find a vegetarian dinner",
-    );
+    expect(messageInput).toHaveValue("Find a vegetarian dinner");
 
     fireEvent.click(screen.getByRole("button", { name: "Stop listening" }));
     await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Start voice input" })).toBeInTheDocument(),
+    );
+    expect(streamChat).not.toHaveBeenCalled();
+    expect(messageInput).toHaveValue("Find a vegetarian dinner");
+
+    fireEvent.change(messageInput, {
+      target: { value: "Find a vegetarian dinner near work" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() =>
       expect(streamChat).toHaveBeenCalledWith(
-        expect.objectContaining({ message: "Find a vegetarian dinner" }),
+        expect.objectContaining({ message: "Find a vegetarian dinner near work" }),
       ),
     );
-    expect(screen.getByRole("textbox", { name: "Message Genie" })).toHaveValue("");
-    expect(screen.getByRole("button", { name: "Start voice input" })).toBeInTheDocument();
+    expect(messageInput).toHaveValue("");
   });
 
   it("shows a non-intrusive error when microphone access is denied", async () => {
@@ -139,56 +153,42 @@ describe("Genie chat", () => {
 
   it("renders streamed tool traces and requires a deliberate order confirmation action", async () => {
     const preview = {
-      restaurant_name: "Mango Leaf",
-      items: [{ dish_id: "D100", name: "Lemon rice", quantity: 1, subtotal: 180 }],
+      restaurant: { id: "R001", name: "Mango Leaf" },
+      items: [{ dish_id: "D100", dish_name: "Lemon rice", quantity: 1, subtotal: 180 }],
       item_subtotal: 180,
       delivery_fee: 25,
       final_total: 205,
       delivery_address: "12 Example Road",
+      requires_high_value_confirmation: false,
     };
     const secretConfirmation = "raw-confirmation-test-secret";
-    const trace = {
-      sequence: 1,
-      tool_name: "preview_order",
-      arguments: { confirmation_id: secretConfirmation },
-      status: "success",
-      result_summary: { total: 205 },
-      duration_ms: 3,
-    };
 
     streamChat.mockImplementation(async ({ message, onEvent }) => {
-      emit(onEvent, "message_start", { conversation_id: "conversation-1" });
       if (message !== "Confirm order") {
         emit(onEvent, "tool_call", {
-          sequence: 1,
-          tool_name: "preview_order",
-          arguments: { address: "12 Example Road" },
+          id: "tool-1",
+          name: "stage_order_preview",
+          arguments: { dish_id: "D100", quantity: 1 },
         });
         emit(onEvent, "tool_result", {
-          trace,
+          id: "tool-1",
+          name: "stage_order_preview",
+          result: { ...preview, confirmation_id: secretConfirmation },
         });
-        emit(onEvent, "assistant_delta", { text: "A nice option. " });
-        emit(onEvent, "assistant_delta", { text: "Review it below." });
-        emit(onEvent, "checkout_preview", { preview });
-        emit(onEvent, "message_complete", {
-          response: "Your order is ready to review.",
+        emit(onEvent, "text", { text: "A nice option. " });
+        emit(onEvent, "text", { text: "Review it below." });
+        emit(onEvent, "meta", {
+          conversation_id: "conversation-1",
           confirmation_required: true,
-          order: preview,
-          tool_traces: [trace],
+          preview,
+          cart_action: "add_to_cart",
         });
       } else {
-        emit(onEvent, "tool_result", {
-          trace: {
-            sequence: 1,
-            tool_name: "place_order",
-            status: "success",
-          },
-        });
-        emit(onEvent, "message_complete", {
-          response: "Your order was placed.",
+        emit(onEvent, "text", { text: "Your order was placed." });
+        emit(onEvent, "meta", {
+          conversation_id: "conversation-1",
           confirmation_required: false,
-          order: { id: "order-1", status: "PLACED" },
-          tool_traces: [],
+          order: { id: "order-1", status: "PLACED", eta_remaining_minutes: 30 },
         });
       }
     });
@@ -205,12 +205,12 @@ describe("Genie chat", () => {
     });
     fireEvent.submit(screen.getByRole("form", { name: "Message Genie" }));
 
-    expect(await screen.findByText("Your order is ready to review.")).toBeInTheDocument();
+    expect(await screen.findByText(/A nice option\. Review it below\./)).toBeInTheDocument();
     expect(screen.getAllByText("Mango Leaf").length).toBeGreaterThan(0);
-    expect(refreshCartMock).not.toHaveBeenCalled();
+    await waitFor(() => expect(refreshCartMock).toHaveBeenCalledTimes(1));
     expect(screen.queryByText(secretConfirmation)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByText(/Activity/));
-    expect(await screen.findByText("preview_order")).toBeInTheDocument();
+    fireEvent.click(screen.getByText(/Tool activity/));
+    expect(await screen.findByText(/Added 1 × Lemon rice/)).toBeInTheDocument();
     expect(JSON.stringify(document.body.textContent)).not.toContain(secretConfirmation);
 
     fireEvent.click(screen.getByRole("button", { name: "Confirm this order" }));
@@ -219,25 +219,22 @@ describe("Genie chat", () => {
     })));
     expect(await screen.findByText("Your order was placed.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Confirm this order" })).not.toBeInTheDocument();
-    await waitFor(() => expect(refreshCartMock).toHaveBeenCalledOnce());
+    expect(refreshCartMock).toHaveBeenCalledTimes(2);
   });
 
-  it.each(["add_to_cart", "remove_from_cart", "set_cart_quantity"])(
+  it.each(["add_to_cart", "remove_cart_item", "update_cart_item"])(
     "refreshes the shared cart after a successful %s tool call",
     async (toolName) => {
       streamChat.mockImplementation(async ({ onEvent }) => {
-        emit(onEvent, "message_start", { conversation_id: "conversation-1" });
         emit(onEvent, "tool_result", {
-          trace: {
-            sequence: 1,
-            tool_name: toolName,
-            status: "success",
-          },
+          id: `trace-${toolName}`,
+          name: toolName,
+          result: { items: [] },
         });
-        emit(onEvent, "message_complete", {
-          response: "Your cart is updated.",
+        emit(onEvent, "meta", {
+          conversation_id: "conversation-1",
           confirmation_required: false,
-          tool_traces: [],
+          cart_action: toolName,
         });
       });
 
@@ -259,44 +256,37 @@ describe("Genie chat", () => {
 
   it("asks Genie for a separate approval above ₹2,000", async () => {
     const preview = {
-      restaurant_name: "Mango Leaf",
-      items: [{ dish_id: "D100", name: "Lemon rice", quantity: 10, subtotal: 2400 }],
+      restaurant: { id: "R001", name: "Mango Leaf" },
+      items: [{ dish_id: "D100", dish_name: "Lemon rice", quantity: 10, subtotal: 2400 }],
       item_subtotal: 2400,
       delivery_fee: 0,
       final_total: 2400,
       delivery_address: "12 Example Road",
-      requires_high_value_approval: true,
-      standard_confirmed: false,
-      high_value_confirmed: false,
+      requires_high_value_confirmation: true,
+      high_value_warning: "Order total exceeds ₹2,000.",
     };
 
     streamChat.mockImplementation(async ({ message, onEvent }) => {
-      emit(onEvent, "message_start", { conversation_id: "conversation-high" });
-      if (message === "Confirm order") {
-        emit(onEvent, "message_complete", {
-          response: "Your standard approval is recorded. Confirm the high-value order separately.",
+      if (message === "I acknowledge the high-value warning") {
+        emit(onEvent, "text", { text: "High-value warning acknowledged." });
+        emit(onEvent, "meta", {
+          conversation_id: "conversation-high",
           confirmation_required: true,
-          requires_high_value_approval: true,
-          standard_confirmed: true,
-          high_value_confirmed: false,
-          order: { ...preview, standard_confirmed: true },
-          tool_traces: [],
+          preview: { ...preview, high_value_acknowledged: true },
         });
-      } else if (message === "Confirm high-value order") {
-        emit(onEvent, "message_complete", {
-          response: "Your order was placed.",
+      } else if (message === "Confirm order") {
+        emit(onEvent, "text", { text: "Your order was placed." });
+        emit(onEvent, "meta", {
+          conversation_id: "conversation-high",
           confirmation_required: false,
           order: { id: "order-high", status: "PLACED" },
-          tool_traces: [],
         });
       } else {
-        emit(onEvent, "checkout_preview", { preview });
-        emit(onEvent, "message_complete", {
-          response: "Review this high-value order.",
+        emit(onEvent, "text", { text: "Review this high-value order." });
+        emit(onEvent, "meta", {
+          conversation_id: "conversation-high",
           confirmation_required: true,
-          requires_high_value_approval: true,
-          order: preview,
-          tool_traces: [],
+          preview,
         });
       }
     });
@@ -315,11 +305,11 @@ describe("Genie chat", () => {
     expect(await screen.findByText("Review this high-value order.")).toBeInTheDocument();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Continue to high-value approval" }),
+      screen.getByRole("button", { name: "Acknowledge high-value warning" }),
     );
     await waitFor(() =>
       expect(streamChat).toHaveBeenLastCalledWith(
-        expect.objectContaining({ message: "Confirm order" }),
+        expect.objectContaining({ message: "I acknowledge the high-value warning" }),
       ),
     );
     fireEvent.click(
@@ -327,7 +317,7 @@ describe("Genie chat", () => {
     );
     await waitFor(() =>
       expect(streamChat).toHaveBeenLastCalledWith(
-        expect.objectContaining({ message: "Confirm high-value order" }),
+        expect.objectContaining({ message: "Confirm order" }),
       ),
     );
     expect(await screen.findByText("Your order was placed.")).toBeInTheDocument();

@@ -1,5 +1,7 @@
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,8 +18,9 @@ from app.schemas.user import (
     UserUpdate,
 )
 from app.services.auth_service import create_evaluation_user, register_user
-from app.services.confirmation_service import invalidate_user_confirmations
-from app.services.checkout_invalidation import invalidate_agent_pending_checkouts
+from app.models.confirmation import CheckoutConfirmation
+from app.models.conversation import PendingCheckout
+from app.services.delivery_service import resolve_coordinates
 
 
 router = APIRouter(prefix="/api", tags=["authentication"])
@@ -88,8 +91,26 @@ def update_profile(
 
     for field, value in fields.items():
         setattr(user, field, value)
-    invalidate_user_confirmations(db, user.id)
-    invalidate_agent_pending_checkouts(db, user_id=user.id)
+    if "city" in fields and "lat" not in fields and "lng" not in fields:
+        user.lat, user.lng = resolve_coordinates(user.city)
+    if set(fields) & {
+        "address",
+        "city",
+        "lat",
+        "lng",
+        "diet",
+        "allergens",
+        "default_budget",
+    }:
+        db.execute(
+            update(CheckoutConfirmation)
+            .where(
+                CheckoutConfirmation.user_id == user.id,
+                CheckoutConfirmation.consumed_at.is_(None),
+            )
+            .values(consumed_at=datetime.now(UTC))
+        )
+        db.query(PendingCheckout).filter(PendingCheckout.user_id == user.id).delete()
     try:
         db.commit()
     except IntegrityError:

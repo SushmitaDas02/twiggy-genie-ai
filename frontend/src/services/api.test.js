@@ -15,4 +15,14 @@ describe("API client startup configuration", () => {
     expect(API_BASE_URL).toBe("http://127.0.0.1:8000");
     expect(api.defaults.baseURL).toBe("/");
   });
+
+  it("requires an explicit API URL in production builds", async () => {
+    vi.stubEnv("VITE_API_BASE_URL", "");
+    vi.stubEnv("DEV", false);
+    vi.resetModules();
+
+    await expect(import("./api")).rejects.toThrow(
+      "VITE_API_BASE_URL is required",
+    );
+  });
 });

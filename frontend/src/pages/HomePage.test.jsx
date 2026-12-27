@@ -7,9 +7,10 @@ import { AuthProvider } from "../contexts/AuthContext";
 import { TOKEN_STORAGE_KEY } from "../services/api";
 import { HomePage } from "./HomePage";
 
-const { getCurrentUserMock, listRestaurantsMock } = vi.hoisted(() => ({
+const { getCurrentUserMock, listRestaurantsMock, getUsualOrderMock } = vi.hoisted(() => ({
   getCurrentUserMock: vi.fn(),
   listRestaurantsMock: vi.fn(),
+  getUsualOrderMock: vi.fn(),
 }));
 
 vi.mock("../services/authService", () => ({
@@ -20,6 +21,9 @@ vi.mock("../services/authService", () => ({
 
 vi.mock("../services/restaurantService", () => ({
   listRestaurants: listRestaurantsMock,
+}));
+vi.mock("../services/orderService", () => ({
+  getUsualOrder: getUsualOrderMock,
 }));
 
 const profileWithSavedCity = {
@@ -46,8 +50,8 @@ const restaurantResponse = {
   total: 1,
 };
 
-function renderExplore() {
-  sessionStorage.setItem(TOKEN_STORAGE_KEY, "profile-token");
+function renderExplore({ authenticated = true } = {}) {
+  if (authenticated) localStorage.setItem(TOKEN_STORAGE_KEY, "profile-token");
   return render(
     <MemoryRouter>
       <AuthProvider>
@@ -70,72 +74,42 @@ describe("Explore city search", () => {
     vi.clearAllMocks();
     getCurrentUserMock.mockResolvedValue(profileWithSavedCity);
     listRestaurantsMock.mockResolvedValue(restaurantResponse);
+    getUsualOrderMock.mockResolvedValue({ has_history: false });
   });
 
-  it("starts empty even after loading an authenticated profile with a saved city", async () => {
+  it("defaults authenticated restaurant browsing to the saved profile city", async () => {
     renderExplore();
-    const city = screen.getByLabelText("City");
-
-    await waitFor(() => expect(getCurrentUserMock).toHaveBeenCalled());
-    expect(city).toHaveValue("");
-    expect(city).toHaveAttribute("placeholder", "Enter city");
+    expect(await screen.findByRole("button", { name: "My city" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await waitFor(() => expect(latestSearchParams().city).toBe("Bengaluru"));
   });
 
-  it("shows exactly the city text the user types", async () => {
+  it("switches to a different supported city and filters restaurants there", async () => {
     const user = userEvent.setup();
     renderExplore();
+    await user.click(await screen.findByRole("button", { name: "Other city" }));
+    const city = screen.getByRole("combobox", { name: "Other city" });
+    expect(city).toHaveValue("Mumbai");
+    await waitFor(() => expect(latestSearchParams().city).toBe("Mumbai"));
+    await user.selectOptions(city, "Delhi");
+    await waitFor(() => expect(latestSearchParams().city).toBe("Delhi"));
+  });
+
+  it("lets guests search any city by name", async () => {
+    const user = userEvent.setup();
+    renderExplore({ authenticated: false });
     const city = screen.getByLabelText("City");
 
     await user.type(city, "Mysuru");
-
     expect(city).toHaveValue("Mysuru");
     await waitFor(() => expect(latestSearchParams().city).toBe("Mysuru"));
   });
 
-  it("lets Backspace remove the last character without restoring the profile city", async () => {
-    const user = userEvent.setup();
-    renderExplore();
-    const city = screen.getByLabelText("City");
-
-    await user.type(city, "Mysuru");
-    await user.keyboard("{Backspace}");
-
-    expect(city).toHaveValue("Mysur");
-    await waitFor(() => expect(latestSearchParams().city).toBe("Mysur"));
-  });
-
-  it("keeps the input empty after clearing it and after search results update", async () => {
-    const user = userEvent.setup();
-    renderExplore();
-    const city = screen.getByLabelText("City");
-
-    await user.type(city, "Mysuru");
-    await user.clear(city);
-    expect(city).toHaveValue("");
-
-    await screen.findByText("Response restaurant");
-    await waitFor(() => expect(latestSearchParams().city).toBeUndefined());
-    expect(city).toHaveValue("");
-    expect(city).not.toHaveValue("Bengaluru");
-  });
-
-  it("does not replace the current input when a restaurant response contains city data", async () => {
-    const user = userEvent.setup();
-    listRestaurantsMock.mockResolvedValue({
-      ...restaurantResponse,
-      city: "Server Default City",
-    });
-    renderExplore();
-    const city = screen.getByLabelText("City");
-
-    await user.type(city, "Mysuru");
-    await screen.findByText("Response restaurant");
-
-    expect(city).toHaveValue("Mysuru");
-  });
-
   it("continues sending cuisine, rating, price, and vegetarian filters", async () => {
     renderExplore();
+    await screen.findByRole("button", { name: "My city" });
     fireEvent.change(screen.getByLabelText("Cuisine"), { target: { value: "Indian" } });
     fireEvent.change(screen.getByRole("combobox", { name: "Minimum rating" }), { target: { value: "4.5" } });
     fireEvent.change(screen.getByRole("combobox", { name: "Price band" }), { target: { value: "3" } });
@@ -143,18 +117,17 @@ describe("Explore city search", () => {
 
     await waitFor(() => {
       expect(latestSearchParams()).toMatchObject({
-        city: undefined,
+        city: "Bengaluru",
         cuisine: "Indian",
-        min_rating: "4.5",
+        rating: "4.5",
         vegetarian: true,
-        price_min: 3,
-        price_max: 3,
+        min_price: 3,
+        max_price: 3,
       });
     });
-    expect(screen.getByLabelText("City")).toHaveValue("");
   });
 
-  it("debounces partial city searches and ignores stale restaurant results", async () => {
+  it("debounces guest city searches and ignores stale restaurant results", async () => {
     vi.useFakeTimers();
     let resolveInitialSearch;
     listRestaurantsMock
@@ -166,7 +139,7 @@ describe("Explore city search", () => {
         items: [{ ...restaurantResponse.items[0], name: "Latest city result" }],
       });
 
-    renderExplore();
+    renderExplore({ authenticated: false });
     const city = screen.getByLabelText("City");
     fireEvent.change(city, { target: { value: "Beng" } });
     fireEvent.change(city, { target: { value: "Bengal" } });

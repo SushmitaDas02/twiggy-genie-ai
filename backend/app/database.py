@@ -1,10 +1,6 @@
 from collections.abc import Iterator
-from hashlib import sha256
-from pathlib import Path
 
-from sqlalchemy import create_engine, inspect
-from sqlalchemy.schema import CreateTable
-from sqlalchemy.engine import URL, make_url
+from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
@@ -15,616 +11,265 @@ class Base(DeclarativeBase):
 
 
 settings = get_settings()
-BACKEND_ROOT = Path(__file__).resolve().parents[1]
-
-
-def resolve_database_url(database_url: str | URL) -> URL:
-    url = make_url(database_url) if isinstance(database_url, str) else database_url
-    if url.get_backend_name() != "sqlite" or not url.database:
-        return url
-    database_path = Path(url.database)
-    if url.database == ":memory:" or database_path.is_absolute():
-        return url
-    return url.set(database=str((BACKEND_ROOT / database_path).resolve()))
-
-
-database_url = resolve_database_url(settings.database_url)
+database_url = settings.resolved_database_url
 connect_args = (
-    {"check_same_thread": False, "timeout": 30}
-    if database_url.get_backend_name() == "sqlite"
+    {"check_same_thread": False}
+    if database_url.drivername.startswith("sqlite")
     else {}
 )
-engine = create_engine(database_url, connect_args=connect_args)
+engine_options = {"pool_pre_ping": True}
+if settings.is_production:
+    engine_options.update(pool_size=5, max_overflow=2, pool_timeout=30)
+engine = create_engine(
+    database_url,
+    connect_args=connect_args,
+    **engine_options,
+)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
-def database_target_id(url: URL = database_url) -> str:
-    if url.get_backend_name() == "sqlite":
-        target = url.database or ":memory:"
-    else:
-        target = "|".join(
-            (
-                url.drivername,
-                url.host or "",
-                str(url.port or ""),
-                url.database or "",
-            )
-        )
-    return sha256(target.encode("utf-8")).hexdigest()[:12]
+POSTGRES_PENDING_CHECKOUT_MIGRATION = """
+DO $migration$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name = 'pending_checkouts'
+    ) THEN
+        IF NOT EXISTS (
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'pending_checkouts'
+              AND column_name = 'encrypted_confirmation_id'
+        ) THEN
+            ALTER TABLE pending_checkouts
+                ADD COLUMN encrypted_confirmation_id TEXT;
+        END IF;
+
+        DELETE FROM pending_checkouts
+        WHERE encrypted_confirmation_id IS NULL
+          AND preview IS NOT NULL
+          AND (preview::text)::jsonb ? 'confirmation_id';
+
+        IF EXISTS (
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'pending_checkouts'
+              AND column_name = 'confirmation_id'
+        ) THEN
+            DELETE FROM pending_checkouts
+            WHERE confirmation_id IS NOT NULL;
+            ALTER TABLE pending_checkouts
+                DROP COLUMN confirmation_id;
+        END IF;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name = 'checkout_confirmations'
+    ) AND NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'checkout_confirmations'
+          AND column_name = 'high_value_acknowledged_at'
+    ) THEN
+        ALTER TABLE checkout_confirmations
+            ADD COLUMN high_value_acknowledged_at TIMESTAMPTZ;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name = 'users'
+    ) THEN
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION;
+        UPDATE users
+        SET
+            lat = CASE lower(city)
+                WHEN 'bengaluru' THEN 12.9716
+                WHEN 'mumbai' THEN 19.0760
+                WHEN 'delhi' THEN 28.6139
+                WHEN 'chennai' THEN 13.0827
+                WHEN 'hyderabad' THEN 17.3850
+                WHEN 'pune' THEN 18.5204
+                ELSE lat
+            END,
+            lng = CASE lower(city)
+                WHEN 'bengaluru' THEN 77.5946
+                WHEN 'mumbai' THEN 72.8777
+                WHEN 'delhi' THEN 77.2090
+                WHEN 'chennai' THEN 80.2707
+                WHEN 'hyderabad' THEN 78.4867
+                WHEN 'pune' THEN 73.8567
+                ELSE lng
+            END
+        WHERE lat IS NULL OR lng IS NULL;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name = 'orders'
+    ) THEN
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS eta_minutes INTEGER;
+    END IF;
+END
+$migration$;
+"""
 
 
-def _table_columns(connection, table_name: str) -> set[str]:
-    rows = connection.exec_driver_sql(
-        f'PRAGMA table_info("{table_name}")'
-    ).fetchall()
-    return {row[1] for row in rows}
+def ensure_postgresql_schema_compatibility(connection) -> None:
+    connection.exec_driver_sql(POSTGRES_PENDING_CHECKOUT_MIGRATION)
 
 
-def _table_is_legacy(connection, table_name: str) -> bool:
-    rows = connection.exec_driver_sql(
-        f'PRAGMA table_info("{table_name}")'
-    ).fetchall()
-    if not rows:
-        return False
-    columns = {row[1]: row for row in rows}
-    if table_name == "carts":
-        return (
-            str(columns["id"][2]).upper() != "INTEGER"
-            or "status" in columns
-        )
-    if table_name == "cart_items":
-        return (
-            str(columns["id"][2]).upper() != "INTEGER"
-            or "unit_price" in columns
-        )
-    if table_name == "orders":
-        return (
-            "item_subtotal" not in columns
-            or "final_total" not in columns
-        )
-    if table_name == "order_items":
-        return "name" not in columns or "price" not in columns
-    return False
-
-
-def ensure_sqlite_commerce_schema(target_engine=engine) -> None:
-    if not str(target_engine.url).startswith("sqlite"):
+def ensure_schema_compatibility() -> None:
+    """Apply small compatibility migrations before metadata creation."""
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as connection:
+            ensure_postgresql_schema_compatibility(connection)
         return
-
-    with target_engine.connect() as connection:
-        legacy_tables = [
-            table_name
-            for table_name in ("carts", "cart_items", "orders", "order_items")
-            if _table_is_legacy(connection, table_name)
-        ]
-        if not legacy_tables:
-            return
-
-        affected_tables = [
-            "checkout_confirmations",
-            "order_items",
-            "orders",
-            "cart_items",
-            "carts",
-        ]
-        for table_name in affected_tables:
-            if _table_columns(connection, table_name):
-                row_count = connection.exec_driver_sql(
-                    f'SELECT COUNT(*) FROM "{table_name}"'
-                ).scalar_one()
-                if row_count:
-                    raise RuntimeError(
-                        "Cannot automatically migrate non-empty legacy commerce "
-                        f"table '{table_name}'. Back up and migrate it manually."
-                    )
-
-        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
-        connection.commit()
-        try:
-            with connection.begin():
-                for table_name in affected_tables:
-                    connection.exec_driver_sql(
-                        f'DROP TABLE IF EXISTS "{table_name}"'
-                    )
-                Base.metadata.create_all(bind=connection)
-        finally:
-            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
-            connection.commit()
-
-
-def ensure_agent_schema(target_engine=engine) -> None:
-    if not str(target_engine.url).startswith("sqlite"):
+    if engine.dialect.name != "sqlite":
         return
-
-    with target_engine.connect() as connection:
-        rows = connection.exec_driver_sql(
-            'PRAGMA table_info("pending_checkouts")'
-        ).fetchall()
-        if not rows:
-            return
-        columns = {row[1] for row in rows}
-        is_legacy = (
-            "confirmation_id" in columns
-            or "encrypted_confirmation_id" not in columns
-            or "confirmation_hash" not in columns
-        )
-        if not is_legacy:
-            return
-
-        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
-        connection.commit()
-        try:
-            with connection.begin():
+    with engine.begin() as connection:
+        table = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='dishes'"
+        ).first()
+        if table is not None:
+            columns = connection.exec_driver_sql("PRAGMA table_info(dishes)").all()
+            if not any(column[1] == "is_available" for column in columns):
                 connection.exec_driver_sql(
-                    'DROP TABLE IF EXISTS "pending_checkouts"'
+                    "ALTER TABLE dishes ADD COLUMN is_available BOOLEAN NOT NULL DEFAULT 1"
                 )
-                Base.metadata.create_all(bind=connection)
-        finally:
-            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
-            connection.commit()
-
-
-def ensure_pending_claim_schema(target_engine=engine) -> None:
-    """Add durable agent-claim fields without recreating pending-checkout rows."""
-    with target_engine.begin() as connection:
-        if connection.dialect.name == "sqlite":
-            rows = connection.exec_driver_sql(
-                'PRAGMA table_info("pending_checkouts")'
-            ).fetchall()
-            if not rows:
-                return
-            columns = {row[1] for row in rows}
-            additions = {
-                "claim_state": (
-                    "VARCHAR(16) NOT NULL DEFAULT 'ACTIVE'"
-                ),
-                "claim_id": "VARCHAR(36)",
-                "claimed_at": "DATETIME",
-                "claim_lease_expires_at": "DATETIME",
-                "completed_at": "DATETIME",
-                "order_id": "VARCHAR(36)",
-            }
-            for name, definition in additions.items():
-                if name not in columns:
-                    connection.exec_driver_sql(
-                        f'ALTER TABLE "pending_checkouts" '
-                        f'ADD COLUMN "{name}" {definition}'
-                    )
+        users_table = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='users'"
+        ).first()
+        if users_table is not None:
+            user_columns = connection.exec_driver_sql("PRAGMA table_info(users)").all()
+            if not any(column[1] == "lat" for column in user_columns):
+                connection.exec_driver_sql("ALTER TABLE users ADD COLUMN lat FLOAT")
+            if not any(column[1] == "lng" for column in user_columns):
+                connection.exec_driver_sql("ALTER TABLE users ADD COLUMN lng FLOAT")
             connection.exec_driver_sql(
-                "CREATE UNIQUE INDEX IF NOT EXISTS "
-                "ix_pending_checkouts_claim_id "
-                'ON "pending_checkouts" (claim_id)'
+                """
+                UPDATE users
+                SET lat = CASE lower(city)
+                    WHEN 'bengaluru' THEN 12.9716
+                    WHEN 'mumbai' THEN 19.0760
+                    WHEN 'delhi' THEN 28.6139
+                    WHEN 'chennai' THEN 13.0827
+                    WHEN 'hyderabad' THEN 17.3850
+                    WHEN 'pune' THEN 18.5204
+                    ELSE lat
+                END,
+                lng = CASE lower(city)
+                    WHEN 'bengaluru' THEN 77.5946
+                    WHEN 'mumbai' THEN 72.8777
+                    WHEN 'delhi' THEN 77.2090
+                    WHEN 'chennai' THEN 80.2707
+                    WHEN 'hyderabad' THEN 78.4867
+                    WHEN 'pune' THEN 73.8567
+                    ELSE lng
+                END
+                WHERE lat IS NULL OR lng IS NULL
+                """
             )
-        elif connection.dialect.name == "postgresql":
-            additions = {
-                "claim_state": "VARCHAR(16) NOT NULL DEFAULT 'ACTIVE'",
-                "claim_id": "VARCHAR(36)",
-                "claimed_at": "TIMESTAMP WITH TIME ZONE",
-                "claim_lease_expires_at": "TIMESTAMP WITH TIME ZONE",
-                "completed_at": "TIMESTAMP WITH TIME ZONE",
-                "order_id": "VARCHAR(36)",
-            }
-            for name, definition in additions.items():
+        orders_table = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='orders'"
+        ).first()
+        if orders_table is not None:
+            order_columns = connection.exec_driver_sql("PRAGMA table_info(orders)").all()
+            if not any(column[1] == "eta_minutes" for column in order_columns):
+                connection.exec_driver_sql(
+                    "ALTER TABLE orders ADD COLUMN eta_minutes INTEGER"
+                )
+        cart_table = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='carts'"
+        ).first()
+        if cart_table is not None:
+            cart_columns = connection.exec_driver_sql("PRAGMA table_info(carts)").all()
+            if not any(column[1] == "version" for column in cart_columns):
+                connection.exec_driver_sql(
+                    "ALTER TABLE carts ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
+                )
+        pending_table = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='pending_checkouts'"
+        ).first()
+        if pending_table is not None:
+            pending_columns = connection.exec_driver_sql(
+                "PRAGMA table_info(pending_checkouts)"
+            ).all()
+            if not any(
+                column[1] == "encrypted_confirmation_id"
+                for column in pending_columns
+            ):
                 connection.exec_driver_sql(
                     "ALTER TABLE pending_checkouts "
-                    f"ADD COLUMN IF NOT EXISTS {name} {definition}"
+                    "ADD COLUMN encrypted_confirmation_id TEXT"
                 )
-            connection.exec_driver_sql(
-                "CREATE UNIQUE INDEX IF NOT EXISTS "
-                "ix_pending_checkouts_claim_id "
-                "ON pending_checkouts (claim_id)"
-            )
-        else:
-            return
-
-        connection.exec_driver_sql(
-            """
-            UPDATE pending_checkouts
-            SET claim_state = 'CLAIMED',
-                claim_id = 'legacy-claim-' || CAST(id AS VARCHAR),
-                claimed_at = consumed_at,
-                claim_lease_expires_at = consumed_at,
-                consumed_at = NULL
-            WHERE claim_id IS NULL
-              AND consumed_at IS NOT NULL
-              AND order_id IS NULL
-            """
-        )
-        connection.exec_driver_sql(
-            """
-            UPDATE pending_checkouts
-            SET claim_state = CASE
-                WHEN consumed_at IS NOT NULL AND order_id IS NOT NULL
-                    THEN 'COMPLETED'
-                WHEN invalidated_at IS NOT NULL THEN 'INVALIDATED'
-                ELSE 'ACTIVE'
-            END
-            WHERE claim_id IS NULL
-            """
-        )
-
-
-def _sqlite_has_redundant_cart_unique_index(connection) -> bool:
-    for row in connection.exec_driver_sql(
-        'PRAGMA index_list("carts")'
-    ).fetchall():
-        if not row[2]:
-            continue
-        columns = tuple(
-            item[2]
-            for item in connection.exec_driver_sql(
-                f'PRAGMA index_info("{row[1]}")'
-            ).fetchall()
-        )
-        if columns == ("user_id", "restaurant_id"):
-            return True
-    return False
-
-
-def _remove_sqlite_cart_restaurant_constraint(target_engine) -> None:
-    with target_engine.connect() as connection:
-        columns = _table_columns(connection, "carts")
-        if not columns:
-            return
-        if not _sqlite_has_redundant_cart_unique_index(connection):
-            return
-        if columns != {"id", "user_id", "restaurant_id"}:
-            raise RuntimeError(
-                "Cannot safely remove the legacy cart constraint from a carts "
-                "table with an unexpected schema"
-            )
-        if _table_columns(connection, "carts_multi_restaurant"):
-            raise RuntimeError(
-                "Unexpected carts_multi_restaurant table blocks the cart migration"
-            )
-
-        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
-        connection.commit()
-        try:
-            with connection.begin():
+            pending_columns = connection.exec_driver_sql(
+                "PRAGMA table_info(pending_checkouts)"
+            ).all()
+            if any(column[1] == "confirmation_id" for column in pending_columns):
                 connection.exec_driver_sql(
-                    """
-                    CREATE TABLE carts_multi_restaurant (
-                        id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-                        user_id VARCHAR(36) NOT NULL,
-                        restaurant_id VARCHAR(16),
-                        CONSTRAINT uq_carts_user_id UNIQUE (user_id),
-                        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-                        FOREIGN KEY(restaurant_id)
-                            REFERENCES restaurants(id) ON DELETE RESTRICT
-                    )
-                    """
+                    "DELETE FROM pending_checkouts "
+                    "WHERE confirmation_id IS NOT NULL "
+                    "OR CAST(preview AS TEXT) LIKE '%confirmation_id%'"
                 )
-                connection.exec_driver_sql(
-                    """
-                    INSERT INTO carts_multi_restaurant (id, user_id, restaurant_id)
-                    SELECT id, user_id, restaurant_id FROM carts
-                    """
-                )
-                connection.exec_driver_sql("DROP TABLE carts")
-                connection.exec_driver_sql(
-                    "ALTER TABLE carts_multi_restaurant RENAME TO carts"
-                )
-                connection.exec_driver_sql(
-                    "CREATE INDEX IF NOT EXISTS ix_carts_user_id ON carts (user_id)"
-                )
-                connection.exec_driver_sql(
-                    "CREATE INDEX IF NOT EXISTS ix_carts_restaurant_id "
-                    "ON carts (restaurant_id)"
-                )
-        finally:
-            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
-            connection.commit()
-
-
-def ensure_multi_restaurant_schema(target_engine=engine) -> None:
-    """Add restaurant snapshots to order items and remove the obsolete cart constraint."""
-    dialect = target_engine.dialect.name
-    if dialect == "sqlite":
-        with target_engine.begin() as connection:
-            columns = _table_columns(connection, "order_items")
-            if columns:
-                if "restaurant_id" not in columns:
+                try:
                     connection.exec_driver_sql(
-                        "ALTER TABLE order_items ADD COLUMN "
-                        "restaurant_id VARCHAR(16) "
-                        "REFERENCES restaurants(id) ON DELETE RESTRICT"
+                        "ALTER TABLE pending_checkouts "
+                        "DROP COLUMN confirmation_id"
                     )
-                if "restaurant_name" not in columns:
+                except Exception:
                     connection.exec_driver_sql(
-                        "ALTER TABLE order_items ADD COLUMN "
-                        "restaurant_name VARCHAR(255) NOT NULL DEFAULT ''"
-                    )
-                connection.exec_driver_sql(
-                    """
-                    UPDATE order_items
-                    SET restaurant_id = (
-                        SELECT orders.restaurant_id
-                        FROM orders
-                        WHERE orders.id = order_items.order_id
-                    )
-                    WHERE restaurant_id IS NULL
-                    """
-                )
-                connection.exec_driver_sql(
-                    """
-                    UPDATE order_items
-                    SET restaurant_name = (
-                        SELECT restaurants.name
-                        FROM orders
-                        JOIN restaurants ON restaurants.id = orders.restaurant_id
-                        WHERE orders.id = order_items.order_id
-                    )
-                    WHERE restaurant_name IS NULL OR restaurant_name = ''
-                    """
-                )
-                missing = connection.exec_driver_sql(
-                    """
-                    SELECT COUNT(*) FROM order_items
-                    WHERE restaurant_id IS NULL
-                       OR restaurant_name IS NULL
-                       OR restaurant_name = ''
-                    """
-                ).scalar_one()
-                if missing:
-                    raise RuntimeError(
-                        "Could not backfill restaurant snapshots for "
-                        f"{missing} order item(s)"
-                    )
-        _remove_sqlite_cart_restaurant_constraint(target_engine)
-        return
-
-    if dialect == "postgresql":
-        with target_engine.begin() as connection:
-            columns = {
-                column["name"]
-                for column in inspect(connection).get_columns("order_items")
-            }
-            if not columns:
-                return
-            connection.exec_driver_sql(
-                "ALTER TABLE order_items ADD COLUMN IF NOT EXISTS "
-                "restaurant_id VARCHAR(16)"
-            )
-            connection.exec_driver_sql(
-                "ALTER TABLE order_items ADD COLUMN IF NOT EXISTS "
-                "restaurant_name VARCHAR(255)"
-            )
-            connection.exec_driver_sql(
-                """
-                UPDATE order_items AS order_item
-                SET restaurant_id = orders.restaurant_id
-                FROM orders
-                WHERE order_item.order_id = orders.id
-                  AND order_item.restaurant_id IS NULL
-                """
-            )
-            connection.exec_driver_sql(
-                """
-                UPDATE order_items AS order_item
-                SET restaurant_name = restaurants.name
-                FROM orders
-                JOIN restaurants ON restaurants.id = orders.restaurant_id
-                WHERE order_item.order_id = orders.id
-                  AND (
-                    order_item.restaurant_name IS NULL
-                    OR order_item.restaurant_name = ''
-                  )
-                """
-            )
-            missing = connection.exec_driver_sql(
-                """
-                SELECT COUNT(*) FROM order_items
-                WHERE restaurant_id IS NULL
-                   OR restaurant_name IS NULL
-                   OR restaurant_name = ''
-                """
-            ).scalar_one()
-            if missing:
-                raise RuntimeError(
-                    "Could not backfill restaurant snapshots for "
-                    f"{missing} order item(s)"
-                )
-            has_restaurant_foreign_key = connection.exec_driver_sql(
-                """
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_constraint AS constraint_row
-                    JOIN pg_attribute AS attribute_row
-                      ON attribute_row.attrelid = constraint_row.conrelid
-                     AND attribute_row.attnum = ANY(constraint_row.conkey)
-                    WHERE constraint_row.conrelid = 'order_items'::regclass
-                      AND constraint_row.contype = 'f'
-                      AND attribute_row.attname = 'restaurant_id'
-                )
-                """
-            ).scalar_one()
-            if not has_restaurant_foreign_key:
-                connection.exec_driver_sql(
-                    "ALTER TABLE order_items "
-                    "ADD CONSTRAINT fk_order_items_restaurant "
-                    "FOREIGN KEY (restaurant_id) REFERENCES restaurants(id) "
-                    "ON DELETE RESTRICT"
-                )
-            connection.exec_driver_sql(
-                "ALTER TABLE order_items ALTER COLUMN restaurant_id SET NOT NULL"
-            )
-            connection.exec_driver_sql(
-                "ALTER TABLE order_items ALTER COLUMN restaurant_name SET NOT NULL"
-            )
-            connection.exec_driver_sql(
-                "ALTER TABLE carts DROP CONSTRAINT IF EXISTS "
-                "uq_carts_user_restaurant"
-            )
-        return
-
-    raise RuntimeError(
-        f"Multi-restaurant schema migration does not support {dialect}"
-    )
-
-
-def ensure_order_lifecycle_schema(target_engine=engine) -> None:
-    """Add nullable stage timestamps without changing historical order data."""
-    additions = {
-        "accepted_at": "DATETIME",
-        "preparing_at": "DATETIME",
-        "out_for_delivery_at": "DATETIME",
-        "delivered_at": "DATETIME",
-    }
-    dialect = target_engine.dialect.name
-    with target_engine.begin() as connection:
-        if dialect == "sqlite":
-            columns = _table_columns(connection, "orders")
-            for name, definition in additions.items():
-                if columns and name not in columns:
-                    connection.exec_driver_sql(
-                        f'ALTER TABLE "orders" ADD COLUMN "{name}" {definition}'
-                    )
-        elif dialect == "postgresql":
-            columns = {
-                column["name"]
-                for column in inspect(connection).get_columns("orders")
-            }
-            if not columns:
-                return
-            for name in additions:
-                connection.exec_driver_sql(
-                    "ALTER TABLE orders "
-                    f"ADD COLUMN IF NOT EXISTS {name} TIMESTAMP WITH TIME ZONE"
-                )
-        else:
-            raise RuntimeError(
-                f"Order lifecycle schema migration does not support {dialect}"
-            )
-
-
-def ensure_checkout_confirmation_schema(target_engine=engine) -> None:
-    """Add budget-cap and approval state to existing checkout confirmations."""
-    dialect = target_engine.dialect.name
-    with target_engine.begin() as connection:
-        if dialect == "sqlite":
-            columns = _table_columns(connection, "checkout_confirmations")
-            additions = {
-                "requested_max_total": "INTEGER",
-                "standard_confirmed": "BOOLEAN NOT NULL DEFAULT 0",
-                "high_value_confirmed": "BOOLEAN NOT NULL DEFAULT 0",
-            }
-            for name, definition in additions.items():
-                if columns and name not in columns:
-                    connection.exec_driver_sql(
-                        f'ALTER TABLE "checkout_confirmations" '
-                        f'ADD COLUMN "{name}" {definition}'
-                    )
-        elif dialect == "postgresql":
-            columns = {
-                column["name"]
-                for column in inspect(connection).get_columns(
-                    "checkout_confirmations"
-                )
-            }
-            additions = {
-                "requested_max_total": "INTEGER",
-                "standard_confirmed": "BOOLEAN NOT NULL DEFAULT FALSE",
-                "high_value_confirmed": "BOOLEAN NOT NULL DEFAULT FALSE",
-            }
-            for name, definition in additions.items():
-                if columns and name not in columns:
-                    connection.exec_driver_sql(
-                        "ALTER TABLE checkout_confirmations "
-                        f"ADD COLUMN {name} {definition}"
-                    )
-        else:
-            raise RuntimeError(
-                "Checkout confirmation schema migration does not support "
-                f"{dialect}"
-            )
-
-
-def ensure_user_budget_schema(target_engine=engine) -> None:
-    """Allow zero-budget evaluation profiles on existing SQLite/PostgreSQL DBs."""
-    dialect = target_engine.dialect.name
-    with target_engine.connect() as connection:
-        if dialect == "sqlite":
-            row = connection.exec_driver_sql(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' "
-                "AND name = 'users'"
-            ).first()
-            if row is None or "default_budget > 0" not in row[0]:
-                return
-
-            from app.models.user import User
-
-            connection.commit()
-            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
-            connection.commit()
-            try:
-                with connection.begin():
-                    create_sql = str(
-                        CreateTable(User.__table__).compile(
-                            dialect=connection.dialect
-                        )
-                    )
-                    create_sql = create_sql.replace(
-                        "CREATE TABLE users (",
-                        "CREATE TABLE users_budget_migrating (",
-                        1,
-                    )
-                    connection.exec_driver_sql(create_sql)
-                    column_names = ", ".join(
-                        f'"{column.name}"' for column in User.__table__.columns
+                        "CREATE TABLE pending_checkouts__migration "
+                        "(id TEXT PRIMARY KEY, "
+                        "user_id TEXT NOT NULL, "
+                        "conversation_id TEXT NOT NULL UNIQUE, "
+                        "confirmation_hash TEXT NOT NULL, "
+                        "encrypted_confirmation_id TEXT, "
+                        "preview JSON NOT NULL, "
+                        "expires_at DATETIME NOT NULL, "
+                        "created_at DATETIME NOT NULL)"
                     )
                     connection.exec_driver_sql(
-                        f"INSERT INTO users_budget_migrating ({column_names}) "
-                        f"SELECT {column_names} FROM users"
+                        "INSERT INTO pending_checkouts__migration "
+                        "(id,user_id,conversation_id,confirmation_hash,"
+                        "encrypted_confirmation_id,preview,expires_at,created_at) "
+                        "SELECT id,user_id,conversation_id,confirmation_hash,"
+                        "encrypted_confirmation_id,preview,expires_at,created_at "
+                        "FROM pending_checkouts"
                     )
-                    connection.exec_driver_sql("DROP TABLE users")
+                    connection.exec_driver_sql("DROP TABLE pending_checkouts")
                     connection.exec_driver_sql(
-                        "ALTER TABLE users_budget_migrating RENAME TO users"
+                        "ALTER TABLE pending_checkouts__migration "
+                        "RENAME TO pending_checkouts"
                     )
-                    for index in User.__table__.indexes:
-                        index.create(connection, checkfirst=True)
-            finally:
-                connection.exec_driver_sql("PRAGMA foreign_keys=ON")
-                connection.commit()
-        elif dialect == "postgresql":
-            constraints = inspect(connection).get_check_constraints("users")
-            budget_constraint = next(
-                (
-                    item
-                    for item in constraints
-                    if item["name"] == "ck_users_default_budget_positive"
-                ),
-                None,
-            )
-            if budget_constraint is None:
-                return
-            if ">=" in budget_constraint["sqltext"]:
-                return
-            with connection.begin():
+        confirmation_table = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name='checkout_confirmations'"
+        ).first()
+        if confirmation_table is not None:
+            confirmation_columns = connection.exec_driver_sql(
+                "PRAGMA table_info(checkout_confirmations)"
+            ).all()
+            if not any(
+                column[1] == "high_value_acknowledged_at"
+                for column in confirmation_columns
+            ):
                 connection.exec_driver_sql(
-                    "ALTER TABLE users DROP CONSTRAINT "
-                    "ck_users_default_budget_positive"
+                    "ALTER TABLE checkout_confirmations "
+                    "ADD COLUMN high_value_acknowledged_at DATETIME"
                 )
-                connection.exec_driver_sql(
-                    "ALTER TABLE users ADD CONSTRAINT "
-                    "ck_users_default_budget_positive "
-                    "CHECK (default_budget >= 0)"
-                )
-        else:
-            raise RuntimeError(
-                f"User budget schema migration does not support {dialect}"
-            )
-
-
-def initialize_database(target_engine=engine) -> None:
-    ensure_sqlite_commerce_schema(target_engine)
-    ensure_agent_schema(target_engine)
-    Base.metadata.create_all(bind=target_engine)
-    ensure_pending_claim_schema(target_engine)
-    ensure_multi_restaurant_schema(target_engine)
-    ensure_order_lifecycle_schema(target_engine)
-    ensure_user_budget_schema(target_engine)
-    ensure_checkout_confirmation_schema(target_engine)
 
 
 def get_db() -> Iterator[Session]:

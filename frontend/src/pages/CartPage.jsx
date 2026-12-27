@@ -9,7 +9,7 @@ import { useCart } from "../contexts/CartContext";
 import { useToast } from "../contexts/ToastContext";
 import { getApiErrorMessage } from "../services/api";
 import {
-  confirmCheckout,
+  acknowledgeHighValue,
   placeOrder,
   previewOrder,
 } from "../services/orderService";
@@ -25,20 +25,12 @@ export function CartPage() {
   const [workingDish, setWorkingDish] = useState("");
   const [working, setWorking] = useState(false);
   const [pageError, setPageError] = useState("");
+  const [highValueAcknowledged, setHighValueAcknowledged] = useState(false);
   const placingRef = useRef(false);
-  const restaurantGroups = cart.restaurant_groups?.length
-    ? cart.restaurant_groups
-    : cart.items.length
-      ? [{
-          restaurant_id: cart.restaurant_id || "restaurant",
-          restaurant_name: cart.restaurant_name,
-          items: cart.items,
-          subtotal: cart.subtotal,
-        }]
-      : [];
-  const hasDietaryViolations = cart.items.some(
-    (item) => item.dietary_allowed === false,
-  );
+  const restaurantName =
+    preview?.restaurant_name
+    || cart.restaurant_name
+    || (cart.restaurant_id ? `Restaurant ${cart.restaurant_id}` : "Your restaurant");
 
   useEffect(() => {
     if (user?.address) setAddress(user.address);
@@ -48,12 +40,13 @@ export function CartPage() {
     setWorkingDish(item.dish_id);
     setPageError("");
     setPreview(null);
+    setHighValueAcknowledged(false);
     try {
       if (action === "remove") {
-        await removeItem(item.dish_id);
-        showToast(`${item.name} removed from your cart.`);
+        await removeItem(item.id);
+        showToast(`${item.dish_name} removed from your cart.`);
       } else {
-        await changeQuantity(item.dish_id, item.quantity + action);
+        await changeQuantity(item.id, item.quantity + action);
       }
     } catch (requestError) {
       setPageError(getApiErrorMessage(requestError, "Your cart could not be updated."));
@@ -66,6 +59,7 @@ export function CartPage() {
     setWorking(true);
     setPageError("");
     setPreview(null);
+    setHighValueAcknowledged(false);
     try {
       await emptyCart();
       showToast("Your cart is clear.");
@@ -81,8 +75,9 @@ export function CartPage() {
     setWorking(true);
     setPageError("");
     setPreview(null);
+    setHighValueAcknowledged(false);
     try {
-      const result = await previewOrder(address.trim() || undefined);
+      const result = await previewOrder({ delivery_address: address.trim() });
       setPreview(result);
     } catch (requestError) {
       setPageError(getApiErrorMessage(requestError, "We couldn’t prepare a checkout preview."));
@@ -91,35 +86,49 @@ export function CartPage() {
     }
   }
 
+  async function acknowledgeWarning() {
+    if (!preview?.confirmation_id || working) return;
+    setWorking(true);
+    setPageError("");
+    try {
+      const result = await acknowledgeHighValue({
+        confirmation_id: preview.confirmation_id,
+        acknowledged: true,
+      });
+      if (!result.acknowledged) {
+        throw new Error("The high-value warning acknowledgment was not recorded.");
+      }
+      setHighValueAcknowledged(true);
+      showToast("High-value warning acknowledged.");
+    } catch (requestError) {
+      setPageError(getApiErrorMessage(
+        requestError,
+        "The high-value warning could not be acknowledged.",
+      ));
+    } finally {
+      setWorking(false);
+    }
+  }
+
   async function confirmOrder() {
     if (placingRef.current || !preview) return;
+    if (
+      preview.requires_high_value_confirmation
+      && !highValueAcknowledged
+    ) {
+      setPageError("Acknowledge the high-value warning before placing this order.");
+      return;
+    }
     placingRef.current = true;
     setWorking(true);
     setPageError("");
     try {
-      if (preview.requires_high_value_approval && !preview.standard_confirmed) {
-        const updated = await confirmCheckout(
-          preview.confirmation_id,
-          "standard",
-        );
-        setPreview(updated);
-        showToast("Standard approval recorded. Please confirm the high-value order separately.");
-        return;
-      }
-      if (!preview.standard_confirmed) {
-        await confirmCheckout(preview.confirmation_id, "standard");
-      }
-      if (
-        preview.requires_high_value_approval
-        && !preview.high_value_confirmed
-      ) {
-        await confirmCheckout(preview.confirmation_id, "high_value");
-      }
-      const order = await placeOrder(
-        preview.confirmation_id,
-        preview.delivery_address,
-      );
+      const order = await placeOrder({
+        confirmation_id: preview.confirmation_id,
+        confirmed: true,
+      });
       setPreview(null);
+      setHighValueAcknowledged(false);
       showToast("Your order has been placed.");
       navigate(`/orders/${encodeURIComponent(order.id)}`, { state: { placed: true } });
       void refreshCart().catch(() => {
@@ -157,12 +166,6 @@ export function CartPage() {
           onRetry={pageError ? () => setPageError("") : refreshCart}
         />
       )}
-      {hasDietaryViolations && (
-        <div className="notice-banner mb-5" role="alert">
-          Some cart items no longer match your profile preferences. Remove
-          restricted items before reviewing checkout.
-        </div>
-      )}
       {!cart.items.length ? (
         <EmptyState
           action="Explore restaurants"
@@ -173,56 +176,48 @@ export function CartPage() {
         <div className="cart-layout">
           <section aria-label="Cart items" className="cart-items-panel">
             <div className="space-y-6">
-              {restaurantGroups.map((group) => (
-                <section aria-label={`${group.restaurant_name} items`} key={group.restaurant_id}>
-                  <div className="cart-restaurant-line">
-                    <span className="cart-store-icon"><ShoppingBag size={17} /></span>
-                    <div className="flex-1">
-                      <p className="text-xs text-muted">From</p>
-                      <p className="font-semibold text-ink">{group.restaurant_name}</p>
-                    </div>
-                    <strong className="text-sm text-ink">{formatMoney(group.subtotal)}</strong>
+              <section aria-label={`${restaurantName} items`}>
+                <div className="cart-restaurant-line">
+                  <span className="cart-store-icon"><ShoppingBag size={17} /></span>
+                  <div className="flex-1">
+                    <p className="text-xs text-muted">From</p>
+                    <p className="font-semibold text-ink">{restaurantName}</p>
                   </div>
-                  <div className="divide-y divide-stone-100">
-                    {group.items.map((item) => (
-                      <article className="cart-row" key={item.dish_id}>
-                        <div className="dish-mark cart-dish-mark"><ShoppingBag size={17} /></div>
-                        <div className="min-w-0 flex-1">
-                          <h2 className="font-semibold text-ink">{item.name}</h2>
-                          <p className="mt-1 text-sm text-muted">{formatMoney(item.unit_price)} each</p>
-                          {!item.available && <p className="mt-1 text-xs font-medium text-red-600">Currently unavailable</p>}
-                          {item.dietary_allowed === false && (
-                            <p className="mt-1 text-xs font-medium text-red-600">
-                              {item.dietary_issue || "This dish no longer matches your profile preferences."}
-                            </p>
-                          )}
-                          <button className="text-button mt-3 text-xs text-muted hover:text-red-600" disabled={workingDish === item.dish_id} onClick={() => mutateItem("remove", item)} type="button">
-                            <Trash2 size={13} /> Remove
-                          </button>
+                  <strong className="text-sm text-ink">{formatMoney(cart.subtotal)}</strong>
+                </div>
+                <div className="divide-y divide-stone-100">
+                  {cart.items.map((item) => (
+                    <article className="cart-row" key={item.id}>
+                      <div className="dish-mark cart-dish-mark"><ShoppingBag size={17} /></div>
+                      <div className="min-w-0 flex-1">
+                        <h2 className="font-semibold text-ink">{item.dish_name}</h2>
+                        <p className="mt-1 text-sm text-muted">{formatMoney(item.unit_price)} each</p>
+                        <button className="text-button mt-3 text-xs text-muted hover:text-red-600" disabled={workingDish === item.dish_id} onClick={() => mutateItem("remove", item)} type="button">
+                          <Trash2 size={13} /> Remove
+                        </button>
+                      </div>
+                      <div className="cart-row-end">
+                        <div aria-label={`Quantity ${item.quantity}`} className="quantity-control">
+                          <button
+                            aria-label={`Decrease ${item.dish_name} quantity`}
+                            disabled={workingDish === item.dish_id || item.quantity <= 1}
+                            onClick={() => mutateItem(-1, item)}
+                            type="button"
+                          ><Minus size={13} /></button>
+                          <span>{item.quantity}</span>
+                          <button
+                            aria-label={`Increase ${item.dish_name} quantity`}
+                            disabled={workingDish === item.dish_id || item.quantity >= 100}
+                            onClick={() => mutateItem(1, item)}
+                            type="button"
+                          ><Plus size={13} /></button>
                         </div>
-                        <div className="cart-row-end">
-                          <div aria-label={`Quantity ${item.quantity}`} className="quantity-control">
-                            <button
-                              aria-label={`Decrease ${item.name} quantity`}
-                              disabled={workingDish === item.dish_id || item.quantity <= 1}
-                              onClick={() => mutateItem(-1, item)}
-                              type="button"
-                            ><Minus size={13} /></button>
-                            <span>{item.quantity}</span>
-                            <button
-                              aria-label={`Increase ${item.name} quantity`}
-                              disabled={workingDish === item.dish_id || item.quantity >= 100 || !item.available || item.dietary_allowed === false}
-                              onClick={() => mutateItem(1, item)}
-                              type="button"
-                            ><Plus size={13} /></button>
-                          </div>
-                          <strong className="mt-3 text-sm text-ink">{formatMoney(item.subtotal)}</strong>
-                        </div>
-                      </article>
-                    ))}
-                  </div>
-                </section>
-              ))}
+                        <strong className="mt-3 text-sm text-ink">{formatMoney(item.subtotal)}</strong>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </section>
             </div>
             <Link className="back-link mt-5" to="/"><ArrowRight className="rotate-180" size={15} /> Add something else</Link>
           </section>
@@ -253,13 +248,19 @@ export function CartPage() {
               <p className="mt-2 text-xs leading-5 text-muted">
                 The preview below uses the backend’s current prices, delivery fee, and totals.
               </p>
-              <button className="button-primary mt-5 w-full" disabled={working || !address.trim() || hasDietaryViolations} type="submit">
+              <button className="button-primary mt-5 w-full" disabled={working || !address.trim()} type="submit">
                 {working ? "Preparing preview…" : "Review order"} <ArrowRight size={16} />
               </button>
             </form>
             {preview && (
               <div className="mt-5">
-                <OrderPreviewCard confirming={working} onConfirm={confirmOrder} preview={preview} />
+                <OrderPreviewCard
+                  confirming={working}
+                  highValueAcknowledged={highValueAcknowledged}
+                  onAcknowledge={acknowledgeWarning}
+                  onConfirm={confirmOrder}
+                  preview={preview}
+                />
               </div>
             )}
             <p className="mt-4 text-center text-xs text-muted">

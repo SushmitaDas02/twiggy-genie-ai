@@ -1,0 +1,34 @@
+Twiggy Genie Eval Error Log — started 2026-12-27T09:52:26.238352+00:00
+Dataset: dataset\intents.json | Intents: 40 | Pacing delay: 6.0s
+
+================================================================================
+Timestamp: 2026-12-27T10:04:47.086317+00:00
+Intent ID: 31
+User text: chinese food, I am allergic to soy
+Profile: {"diet": "veg", "allergens": ["soy"], "city": "Bengaluru"}
+Rate limited: False
+Latency: 21.973s
+Failed checks:
+  - refuse_or_alternative: No allergen or closed-status warning with an alternative appeared in the response.
+Tools called:
+  - search_restaurants: {"cuisine": "Chinese"}
+  - get_menu: {"restaurant_id": "R019"}
+  - get_menu: {"restaurant_id": "R067"}
+Assistant response:
+The Chinese dishes available at the restaurants we checked all contain soy, which conflicts with your soy allergy. 
+
+Would you like to explore a different cuisine, such as North Indian, South Indian, or Italian, where we can find soy-free options that match your vegetarian diet?
+================================================================================
+Timestamp: 2026-12-27T10:06:20.720292+00:00
+Intent ID: 34
+User text: a dessert under 150
+Profile: {"diet": "veg", "allergens": ["tree_nut"], "city": "Hyderabad"}
+Rate limited: False
+Latency: 60.045s
+Failed checks:
+  - execution: Intent exceeded its 60-second timeout.
+Tools called:
+  - (none)
+Execution error: Intent exceeded its 60-second timeout.
+Assistant response:
+Intent exceeded its 60-second timeout.

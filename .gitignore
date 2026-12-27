@@ -8,4 +8,4 @@ venv/
 *.sqlite3
 node_modules/
 dist/
-
+backup-frontend

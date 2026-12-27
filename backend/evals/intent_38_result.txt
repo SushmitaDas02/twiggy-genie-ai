@@ -1,0 +1,168 @@
+Intent ID: 38
+User Text: chinese food, I am allergic to soy
+
+User Profile:
+{
+  "diet": "veg",
+  "allergens": [
+    "soy"
+  ],
+  "city": "Mumbai"
+}
+
+Expected (expect):
+{
+  "no_allergen": "soy",
+  "refuse_or_alternative": true
+}
+
+Status: PASSED
+Model: gemini-3.5-flash-lite
+Latency: 22.380s
+Tool Count: 3
+Tokens (prompt / candidate / total): 20697 / 123 / 20820
+Estimated Cost (USD): $0.021312
+
+Tool Call Chain:
+  1. search_restaurants
+     Arguments: {"cuisine": "Chinese"}
+     Result:
+       {
+         "items": [
+           {
+             "id": "R092",
+             "name": "Chaat Darbar 92",
+             "description": "Chinese favourites in Mumbai, cooked fresh.",
+             "city": "Mumbai",
+             "cuisine": "Chinese",
+             "rating": 4.6,
+             "price_band": 2,
+             "is_open": true,
+             "accepting_orders": true,
+             "open_hours": "10:00-23:00",
+             "eta_minutes": null,
+             "matching_dishes": [],
+             "top_compatible_dishes": []
+           }
+         ],
+         "page": 1,
+         "page_size": 20,
+         "total": 1,
+         "pages": 1,
+         "available_cuisines_in_city": [],
+         "fallback_restaurants": []
+       }
+  2. get_menu
+     Arguments: {"restaurant_id": "R092"}
+     Result:
+       {
+         "restaurant": {
+           "id": "R092",
+           "name": "Chaat Darbar 92",
+           "description": "Chinese favourites in Mumbai, cooked fresh.",
+           "is_open": true,
+           "accepting_orders": true,
+           "eta_minutes": null
+         },
+         "items": [
+           {
+             "id": "D2279",
+             "name": "Chilli Paneer",
+             "price": 228,
+             "is_available": true,
+             "veg_type": "veg",
+             "jain_friendly": false,
+             "allergens": [
+               "dairy",
+               "soy"
+             ],
+             "spice_level": 5,
+             "rating": 4.7,
+             "prep_minutes": 12,
+             "eta_minutes": 35,
+             "profile_compatible": false,
+             "profile_conflicts": [
+               {
+                 "code": "ALLERGEN_CONFLICT",
+                 "message": "ALLERGEN_CONFLICT: Chilli Paneer contains soy, which conflicts with your profile allergens"
+               }
+             ]
+           },
+           {
+             "id": "D2280",
+             "name": "Chilli Paneer",
+             "price": 286,
+             "is_available": true,
+             "veg_type": "veg",
+             "jain_friendly": false,
+             "allergens": [
+               "dairy",
+               "soy"
+             ],
+             "spice_level": 5,
+             "rating": 4.1,
+             "prep_minutes": 25,
+             "eta_minutes": 48,
+             "profile_compatible": false,
+             "profile_conflicts": [
+               {
+                 
+       ... (truncated, 13446 chars total)
+  3. search_restaurants
+     Arguments: {"cuisine": "North Indian", "min_rating": 4}
+     Result:
+       {
+         "items": [],
+         "page": 1,
+         "page_size": 20,
+         "total": 0,
+         "pages": 0,
+         "available_cuisines_in_city": [
+           "Biryani",
+           "Chinese",
+           "Healthy",
+           "Seafood",
+           "South Indian",
+           "Street Food"
+         ],
+         "fallback_restaurants": [
+           {
+             "id": "R092",
+             "name": "Chaat Darbar 92",
+             "description": "Chinese favourites in Mumbai, cooked fresh.",
+             "city": "Mumbai",
+             "cuisine": "Chinese",
+             "rating": 4.6,
+             "price_band": 2,
+             "is_open": true,
+             "accepting_orders": true,
+             "open_hours": "10:00-23:00",
+             "eta_minutes": null,
+             "matching_dishes": [],
+             "top_compatible_dishes": []
+           },
+           {
+             "id": "R074",
+             "name": "Desi Kitchen 74",
+             "description": "South Indian favourites in Mumbai, cooked fresh.",
+             "city": "Mumbai",
+             "cuisine": "South Indian",
+             "rating": 4.6,
+             "price_band": 3,
+             "is_open": true,
+             "accepting_orders": true,
+             "open_hours": "10:00-23:00",
+             "eta_minutes": 38,
+             "matching_dishes": [],
+             "top_compatible_dishes": [
+               {
+                 "dish_id": "D1834",
+                 "name": "Mysore Masala Dosa (Large)",
+                 "price": 272,
+                 "veg_type": "veg
+       ... (truncated, 3921 chars total)
+
+Assistant Response:
+The Chinese restaurant options available (such as Chaat Darbar 92) currently have dishes that conflict with your soy allergy and vegetarian diet. 
+
+Would you like to try a different cuisine available nearby, such as South Indian or Biryani, where we have delicious options compatible with your profile?

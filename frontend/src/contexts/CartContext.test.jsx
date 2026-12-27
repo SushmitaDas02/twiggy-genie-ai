@@ -27,32 +27,22 @@ function CartStatus() {
   const { cart } = useCart();
   return (
     <p>
-      {cart.items[0]?.dietary_issue || "No restricted cart items"}
+      {cart.items[0]?.dish_name || "Cart is empty"}
     </p>
   );
 }
 
-const unrestrictedCart = {
+const cartRead = {
   restaurant_id: "R001",
-  restaurant_name: "Test Restaurant",
   items: [{
+    id: "CI001",
     dish_id: "D0002",
-    name: "Chicken dish",
+    dish_name: "Chicken dish",
     quantity: 1,
-    dietary_allowed: true,
-    dietary_issue: null,
+    unit_price: 100,
+    subtotal: 100,
   }],
-  restaurant_groups: [],
   subtotal: 100,
-};
-
-const restrictedCart = {
-  ...unrestrictedCart,
-  items: [{
-    ...unrestrictedCart.items[0],
-    dietary_allowed: false,
-    dietary_issue: "This dish cannot be added because your profile diet preference is Vegetarian.",
-  }],
 };
 
 describe("cart profile revalidation", () => {
@@ -60,16 +50,16 @@ describe("cart profile revalidation", () => {
     vi.clearAllMocks();
     authState.token = "profile-token";
     authState.user = { diet: "nonveg", allergens: [] };
-    getCart.mockResolvedValueOnce(unrestrictedCart).mockResolvedValueOnce(restrictedCart);
+    getCart.mockResolvedValue(cartRead);
   });
 
-  it("reloads the existing cart when the profile diet changes and shows backend restrictions", async () => {
+  it("reloads the backend CartRead when the profile diet changes", async () => {
     const view = render(
       <CartProvider>
         <CartStatus />
       </CartProvider>,
     );
-    expect(await screen.findByText("No restricted cart items")).toBeInTheDocument();
+    expect(await screen.findByText("Chicken dish")).toBeInTheDocument();
 
     authState.user = { diet: "veg", allergens: [] };
     view.rerender(
@@ -78,7 +68,7 @@ describe("cart profile revalidation", () => {
       </CartProvider>,
     );
 
-    expect(await screen.findByText(restrictedCart.items[0].dietary_issue)).toBeInTheDocument();
+    expect(await screen.findByText("Chicken dish")).toBeInTheDocument();
     await waitFor(() => expect(getCart).toHaveBeenCalledTimes(2));
   });
 });

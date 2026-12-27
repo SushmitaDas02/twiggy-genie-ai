@@ -4,8 +4,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProfilePage } from "./ProfilePage";
 import { updateProfile } from "../services/authService";
 
-const { setUser, user } = vi.hoisted(() => ({
+const { setUser, resetConversation, user } = vi.hoisted(() => ({
   setUser: vi.fn(),
+  resetConversation: vi.fn(),
   user: {
     id: "user-1",
     name: "Mira Rao",
@@ -24,6 +25,10 @@ vi.mock("../contexts/AuthContext", () => ({
 
 vi.mock("../contexts/ToastContext", () => ({
   useToast: () => ({ showToast: vi.fn() }),
+}));
+
+vi.mock("../contexts/GenieContext", () => ({
+  useGenieConversation: () => ({ resetConversation }),
 }));
 
 vi.mock("../services/authService", () => ({
@@ -54,5 +59,19 @@ describe("profile preferences", () => {
       budget: 700,
     }));
     expect(setUser).toHaveBeenCalledWith(expect.objectContaining({ diet: "jain" }));
+  });
+
+  it("clears the active Genie conversation when the saved city changes", async () => {
+    updateProfile.mockResolvedValue({ ...user, city: "Mumbai" });
+    render(<ProfilePage />);
+
+    expect(screen.getByText(/cities in our current restaurant dataset and ETA map/)).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("combobox", { name: "City" }), {
+      target: { value: "Mumbai" },
+    });
+    fireEvent.submit(screen.getByRole("button", { name: /save changes/i }).closest("form"));
+
+    await waitFor(() => expect(resetConversation).toHaveBeenCalledOnce());
+    expect(updateProfile).toHaveBeenCalledWith(expect.objectContaining({ city: "Mumbai" }));
   });
 });

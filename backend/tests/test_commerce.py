@@ -1,93 +1,120 @@
-import json
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
-
 import pytest
-from cryptography.fernet import Fernet
+from datetime import UTC, datetime, time, timedelta
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.config import get_settings
 from app.database import Base, get_db
-from app.main import app as fastapi_app
-import app.models  # noqa: F401
+from app.main import app
 from app.models.dish import Dish
-from app.models.cart import Cart
-from app.models.confirmation import CheckoutConfirmation
-from app.models.order import Order, OrderItem
+from app.models.order import Order
 from app.models.restaurant import Restaurant
-from app.models.conversation import Conversation, PendingCheckout
-from app.schemas.commerce import OrderStatus
-from app.services import order_service
-from app.services.errors import CommerceError
-from app.services.confirmation_service import hash_confirmation_id
-from app.services.order_service import transition_order_status
-from app.agent.pending import PendingCheckoutEncryption, PendingCheckoutStore
-
-
-DATASET_DIR = Path(__file__).resolve().parents[2] / "dataset"
+from app.models.user import User
+from app.services.commerce_service import (
+    advance_order_lifecycle,
+    cancel_order,
+    transition_order_status,
+)
+from app.services.commerce_service import preview_confirmed_order
+from app.services.delivery_service import restaurant_accepting_orders
 
 
 @pytest.fixture
-def client(monkeypatch):
-    monkeypatch.setenv("JWT_SECRET_KEY", "test-only-signing-secret-not-for-production")
+def commerce_client(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-only-commerce-signing-secret")
+    monkeypatch.setenv("APP_ENV", "development")
+    from app.config import get_settings
+
     get_settings.cache_clear()
-    test_engine = create_engine(
+    engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(test_engine)
-    test_session = sessionmaker(
-        bind=test_engine,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-
-    restaurants = json.loads(
-        (DATASET_DIR / "restaurants.json").read_text(encoding="utf-8")
-    )
-    dishes = json.loads(
-        (DATASET_DIR / "dishes.json").read_text(encoding="utf-8")
-    )
+    Base.metadata.create_all(engine)
+    test_session = sessionmaker(bind=engine, expire_on_commit=False)
     with test_session.begin() as db:
         db.add_all(
             [
                 Restaurant(
-                    id=item["id"],
-                    name=item["name"],
-                    city=item["city"],
-                    cuisine=item["cuisine"],
-                    description=item["description"],
-                    lat=item["lat"],
-                    lng=item["lng"],
-                    rating=item["rating"],
-                    open_hours=item["open_hours"],
-                    is_open=item["is_open"],
-                    price_band=item["price_band"],
-                )
-                for item in restaurants
-            ]
-        )
-        db.flush()
-        db.add_all(
-            [
+                    id="RTEST",
+                    name="Test Kitchen",
+                    city="Bengaluru",
+                    cuisine="South Indian",
+                    description="Test restaurant",
+                    lat=12.1,
+                    lng=77.1,
+                    rating=4.5,
+                    open_hours="10:00-22:00",
+                    is_open=True,
+                    price_band=2,
+                ),
+                Restaurant(
+                    id="ROTHER",
+                    name="Other Kitchen",
+                    city="Mumbai",
+                    cuisine="North Indian",
+                    description="Other test restaurant",
+                    lat=19.1,
+                    lng=72.1,
+                    rating=4.1,
+                    open_hours="09:00-21:00",
+                    is_open=True,
+                    price_band=3,
+                ),
+                Restaurant(
+                    id="RCLOSED",
+                    name="Closed Kitchen",
+                    city="Delhi",
+                    cuisine="Fast Food",
+                    description="Closed test restaurant",
+                    lat=28.1,
+                    lng=77.2,
+                    rating=3.8,
+                    open_hours="10:00-20:00",
+                    is_open=False,
+                    price_band=1,
+                ),
                 Dish(
-                    id=item["id"],
-                    restaurant_id=item["restaurant_id"],
-                    name=item["name"],
-                    veg_type=item["veg_type"],
-                    jain_friendly=item["jain_friendly"],
-                    spice_level=item["spice_level"],
-                    allergens=item["allergens"],
-                    price=item["price"],
-                    prep_minutes=item["prep_minutes"],
-                    rating=item["rating"],
-                )
-                for item in dishes
+                    id="DTEST",
+                    restaurant_id="RTEST",
+                    name="Masala Dosa",
+                    veg_type="veg",
+                    jain_friendly=True,
+                    spice_level=2,
+                    allergens=[],
+                    price=250,
+                    prep_minutes=15,
+                    rating=4.3,
+                    is_available=True,
+                ),
+                Dish(
+                    id="DOTHER",
+                    restaurant_id="ROTHER",
+                    name="Paneer Curry",
+                    veg_type="veg",
+                    jain_friendly=False,
+                    spice_level=3,
+                    allergens=["milk"],
+                    price=300,
+                    prep_minutes=20,
+                    rating=4.0,
+                    is_available=True,
+                ),
+                Dish(
+                    id="DCLOSED",
+                    restaurant_id="RCLOSED",
+                    name="Test Burger",
+                    veg_type="veg",
+                    jain_friendly=False,
+                    spice_level=1,
+                    allergens=[],
+                    price=180,
+                    prep_minutes=10,
+                    rating=3.5,
+                    is_available=True,
+                ),
             ]
         )
 
@@ -95,28 +122,24 @@ def client(monkeypatch):
         with test_session() as db:
             yield db
 
-    fastapi_app.dependency_overrides[get_db] = override_get_db
-    fastapi_app.state.test_session = test_session
-    with TestClient(fastapi_app) as test_client:
-        yield test_client
-    fastapi_app.dependency_overrides.clear()
-    del fastapi_app.state.test_session
-    test_engine.dispose()
+    app.dependency_overrides[get_db] = override_get_db
+    app.state.test_session = test_session
+    with TestClient(app) as client:
+        yield client
+    app.dependency_overrides.clear()
+    del app.state.test_session
+    engine.dispose()
     get_settings.cache_clear()
 
 
-def auth_header(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
-
-
-def create_user(client: TestClient, email: str):
+def signup(client: TestClient, email: str) -> dict:
     response = client.post(
         "/api/auth/signup",
         json={
             "name": "Commerce User",
             "email": email,
             "password": "SecurePassword123",
-            "address": "123 Test Street",
+            "address": "42 Test Street",
             "city": "Bengaluru",
             "diet": "veg",
             "allergens": [],
@@ -127,1022 +150,356 @@ def create_user(client: TestClient, email: str):
     return response.json()
 
 
-def add_item(client: TestClient, token: str, dish_id: str, quantity: int = 1):
-    return client.post(
-        "/api/cart/items",
-        headers=auth_header(token),
-        json={"dish_id": dish_id, "quantity": quantity},
-    )
+def headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
 
 
-def place_order_with_confirmation(
-    client: TestClient,
-    token: str,
-    *,
-    address: str | None = None,
+def test_restaurant_search_filters_and_detail(commerce_client: TestClient):
+    found = commerce_client.get("/api/restaurants", params={"search": "Test", "city": "Bengaluru", "cuisine": "South", "rating": 4, "vegetarian": True, "min_price": 2, "max_price": 2})
+    assert found.status_code == 200
+    assert found.json()["total"] == 1
+    assert found.json()["items"][0]["id"] == "RTEST"
+    assert found.json()["items"][0]["is_open"] is True
+    assert commerce_client.get("/api/restaurants/RTEST").status_code == 200
+
+
+def test_authenticated_restaurant_search_defaults_to_profile_city_and_eta(
+    commerce_client: TestClient,
 ):
-    headers = auth_header(token)
-    preview = client.post(
-        "/api/orders/preview",
-        headers=headers,
-        json={"address": address} if address else {},
-    )
-    if preview.status_code != 200:
-        return preview
-
-    confirmation_id = preview.json()["confirmation_id"]
-    approval_payload = {
-        "confirmation_id": confirmation_id,
-        "approval_type": "standard",
-        "confirmed": True,
-    }
-    approval = client.post(
-        "/api/orders/confirm",
-        headers=headers,
-        json=approval_payload,
-    )
-    if approval.status_code != 200:
-        return approval
-    if preview.json()["requires_high_value_approval"]:
-        high_value = client.post(
-            "/api/orders/confirm",
-            headers=headers,
-            json={**approval_payload, "approval_type": "high_value"},
-        )
-        if high_value.status_code != 200:
-            return high_value
-
-    return client.post(
-        "/api/orders",
-        headers=headers,
-        json={
-            "confirmation_id": confirmation_id,
-            "confirmed": True,
-            "address": address,
-        },
-    )
-
-
-def update_profile(client: TestClient, token: str, **fields):
-    return client.put(
-        "/api/auth/me",
-        headers=auth_header(token),
-        json=fields,
-    )
-
-
-def test_restaurant_search_filters_and_pagination(client: TestClient):
-    response = client.get(
+    auth = signup(commerce_client, "eta-search@example.com")
+    response = commerce_client.get(
         "/api/restaurants",
-        params={
-            "city": "Bengaluru",
-            "cuisine": "South Indian",
-            "min_rating": 4,
-            "vegetarian": True,
-            "price_min": 1,
-            "price_max": 4,
-            "page": 1,
-            "page_size": 5,
-        },
+        headers=headers(auth["access_token"]),
+        params={"max_eta": 1000},
     )
-
     assert response.status_code == 200
-    payload = response.json()
-    assert payload["page"] == 1
-    assert payload["page_size"] == 5
-    assert payload["items"]
-    assert all(item["city"] == "Bengaluru" for item in payload["items"])
-    assert all(item["cuisine"] == "South Indian" for item in payload["items"])
-    assert all(item["rating"] >= 4 for item in payload["items"])
+    assert {item["city"] for item in response.json()["items"]} == {"Bengaluru"}
+    assert isinstance(response.json()["items"][0]["eta_minutes"], int)
 
-    search = client.get("/api/restaurants", params={"search": "Chaat Hub 1"})
-    assert search.status_code == 200
-    assert search.json()["items"][0]["id"] == "R001"
 
-    partial_city = client.get("/api/restaurants", params={"city": "Beng"})
-    assert partial_city.status_code == 200
-    assert partial_city.json()["items"]
-    assert all(
-        "beng" in item["city"].casefold()
-        for item in partial_city.json()["items"]
+def test_overnight_restaurant_hours_are_supported():
+    restaurant = Restaurant(
+        id="ROVERNIGHT",
+        name="Overnight Kitchen",
+        city="Bengaluru",
+        cuisine="Indian",
+        description="Test",
+        lat=12.9,
+        lng=77.6,
+        rating=4.0,
+        open_hours="18:00-02:00",
+        is_open=True,
+        price_band=1,
     )
+    assert restaurant_accepting_orders(restaurant, time(23, 0)) is True
+    assert restaurant_accepting_orders(restaurant, time(1, 0)) is True
+    assert restaurant_accepting_orders(restaurant, time(12, 0)) is False
 
 
-def test_restaurant_detail_and_unknown_restaurant(client: TestClient):
-    response = client.get("/api/restaurants/R001")
-
-    assert response.status_code == 200
-    assert response.json()["id"] == "R001"
-    assert response.json()["price_band"] == 2
-    assert client.get("/api/restaurants/R999").status_code == 404
-
-
-def test_menu_filters_specific_dish_and_restaurant_membership(client: TestClient):
-    menu = client.get(
-        "/api/restaurants/R001/menu",
-        params={"veg_type": "veg", "category": "Masala"},
-    )
-    dish = client.get("/api/restaurants/R001/menu/D0001")
-    wrong_restaurant = client.get("/api/restaurants/R002/menu/D0001")
-
+def test_menu_filters_and_dish_validation(commerce_client: TestClient):
+    menu = commerce_client.get("/api/restaurants/RTEST/menu", params={"veg_type": "veg", "category": "Dosa"})
     assert menu.status_code == 200
-    assert menu.json()
-    assert all(item["veg_type"] == "veg" for item in menu.json())
-    assert all("Masala" in item["name"] for item in menu.json())
-    assert dish.status_code == 200
-    assert dish.json()["id"] == "D0001"
-    assert dish.json()["available"] is True
-    assert wrong_restaurant.status_code == 404
+    assert menu.json()["total"] == 1
+    assert commerce_client.get("/api/restaurants/RTEST/menu/DTEST").status_code == 200
+    assert commerce_client.get("/api/restaurants/ROTHER/menu/DTEST").status_code == 404
 
 
-def test_add_update_remove_and_clear_cart(client: TestClient):
-    token = create_user(client, "cart@example.com")["access_token"]
-    headers = auth_header(token)
-
-    added = add_item(client, token, "D0001", 2)
-    updated = client.patch(
-        "/api/cart/items/D0001",
-        headers=headers,
-        json={"quantity": 3},
-    )
-    removed = client.delete("/api/cart/items/D0001", headers=headers)
-    added_again = add_item(client, token, "D0001")
-    cleared = client.delete("/api/cart", headers=headers)
-    viewed = client.get("/api/cart", headers=headers)
-
-    assert added.status_code == 200
-    assert added.json()["subtotal"] == 686
+def test_cart_add_update_remove_clear_and_invalid_quantity(commerce_client: TestClient):
+    auth = signup(commerce_client, "cart@example.com")
+    h = headers(auth["access_token"])
+    assert commerce_client.post("/api/cart/items", headers=h, json={"dish_id": "DTEST", "quantity": 2}).status_code == 200
+    updated = commerce_client.patch("/api/cart/items/DTEST", headers=h, json={"quantity": 3})
     assert updated.status_code == 200
-    assert updated.json()["items"][0]["quantity"] == 3
-    assert updated.json()["subtotal"] == 1029
-    assert removed.status_code == 200
-    assert removed.json()["items"] == []
-    with fastapi_app.state.test_session() as db:
-        assert db.scalar(select(Cart.restaurant_id)) is None
-    assert added_again.status_code == 200, added_again.text
+    assert updated.json()["subtotal"] == 750
+    assert commerce_client.patch("/api/cart/items/DTEST", headers=h, json={"quantity": 0}).status_code == 422
+    assert commerce_client.delete("/api/cart/items/DTEST", headers=h).status_code == 200
+    assert commerce_client.post("/api/cart/items", headers=h, json={"dish_id": "DTEST", "quantity": 1}).status_code == 200
+    cleared = commerce_client.delete("/api/cart", headers=h)
     assert cleared.status_code == 200
-    assert viewed.json()["items"] == []
+    assert cleared.json()["items"] == []
 
 
-def test_invalid_dish_and_quantity_are_rejected(client: TestClient):
-    token = create_user(client, "invalid@example.com")["access_token"]
-
-    invalid_dish = add_item(client, token, "D9999")
-    invalid_quantity = add_item(client, token, "D0001", 0)
-    unavailable_dish = add_item(client, token, "D0301")
-
-    assert invalid_dish.status_code == 404
-    assert invalid_quantity.status_code == 422
-    assert unavailable_dish.status_code == 409
-
-
-def test_vegetarian_profile_allows_veg_and_rejects_egg_chicken_and_fish(
-    client: TestClient,
+def test_cart_and_checkout_revalidate_updated_diet_and_allergens(
+    commerce_client: TestClient,
 ):
-    token = create_user(client, "vegetarian-guardrail@example.com")["access_token"]
-
-    vegetarian = add_item(client, token, "D0001")
-    egg = add_item(client, token, "D0056")
-    chicken = add_item(client, token, "D0002")
-    fish = add_item(client, token, "D0352")
-    cart = client.get("/api/cart", headers=auth_header(token))
-
-    assert vegetarian.status_code == 200
-    assert vegetarian.json()["items"][0]["dietary_allowed"] is True
-    assert egg.status_code == 409
-    assert "profile diet preference is Vegetarian" in egg.json()["detail"]["message"]
-    assert "Egg-containing" in egg.json()["detail"]["message"]
-    assert egg.json()["detail"]["rejection"]["code"] == "DIET_CONFLICT"
-    assert len(egg.json()["detail"]["rejection"]["alternatives"]) <= 3
-    assert chicken.status_code == 409
-    assert "Non-Vegetarian" in chicken.json()["detail"]["message"]
-    alternatives = chicken.json()["detail"]["rejection"]["alternatives"]
-    assert alternatives
-    assert all(
-        alternative["veg_type"] == "veg"
-        and alternative["price"] <= 500
-        for alternative in alternatives
-    )
-    assert fish.status_code == 409
-    assert "Non-Vegetarian" in fish.json()["detail"]["message"]
-    assert [(item["dish_id"], item["quantity"]) for item in cart.json()["items"]] == [
-        ("D0001", 1)
-    ]
-
-
-def test_eggetarian_profile_allows_verified_egg_but_not_nonvegetarian(
-    client: TestClient,
-):
-    token = create_user(client, "eggetarian-guardrail@example.com")["access_token"]
-    changed = update_profile(client, token, diet="eggetarian")
-
-    egg = add_item(client, token, "D0056")
-    chicken = add_item(client, token, "D0002")
-
-    assert changed.status_code == 200
-    assert egg.status_code == 200
-    assert egg.json()["items"][0]["dish_id"] == "D0056"
-    assert chicken.status_code == 409
-    assert "Eggetarian" in chicken.json()["detail"]["message"]
-
-
-def test_unknown_dish_classification_is_rejected(client: TestClient):
-    token = create_user(client, "unknown-classification@example.com")["access_token"]
-    with fastapi_app.state.test_session() as db:
-        dish = db.get(Dish, "D0001")
-        assert dish is not None
-        dish.veg_type = "uncertain"
+    auth = signup(commerce_client, "revalidate@example.com")
+    h = headers(auth["access_token"])
+    with commerce_client.app.state.test_session() as db:
+        db.get(Dish, "DTEST").jain_friendly = False
         db.commit()
 
-    rejected = add_item(client, token, "D0001")
-
-    assert rejected.status_code == 409
-    assert "classification is missing or unverified" in rejected.json()["detail"]["message"]
-    assert rejected.json()["detail"]["rejection"]["alternatives"]
-    assert client.get("/api/cart", headers=auth_header(token)).json()["items"] == []
-
-
-def test_allergen_is_reported_and_blocks_an_eggetarian_dish(client: TestClient):
-    token = create_user(client, "allergen-guardrail@example.com")["access_token"]
-    changed = update_profile(
-        client,
-        token,
-        diet="eggetarian",
-        allergens=["egg"],
+    added = commerce_client.post(
+        "/api/cart/items",
+        headers=h,
+        json={"dish_id": "DTEST", "quantity": 1},
     )
+    assert added.status_code == 200
+    preview = commerce_client.post("/api/orders/preview", headers=h).json()
 
-    blocked = add_item(client, token, "D0056")
-    cart = client.get("/api/cart", headers=auth_header(token))
+    with commerce_client.app.state.test_session() as db:
+        db.get(User, auth["user"]["id"]).diet = "jain"
+        db.commit()
 
-    assert changed.status_code == 200
-    assert blocked.status_code == 409
-    assert blocked.json()["detail"]["message"] == (
-        "This dish cannot be added because it contains an allergen in your "
-        "profile: egg."
-    )
-    assert blocked.json()["detail"]["rejection"]["allergens"] == ["egg"]
-    assert all(
-        "egg" not in alternative["allergens"]
-        for alternative in blocked.json()["detail"]["rejection"]["alternatives"]
-    )
-    assert cart.json()["items"] == []
-
-
-def test_jain_profile_requires_verified_vegetarian_jain_compatible_dish(
-    client: TestClient,
-):
-    token = create_user(client, "jain-guardrail@example.com")["access_token"]
-    changed = update_profile(client, token, diet="jain")
-
-    allowed = add_item(client, token, "D0005")
-    not_jain_verified = add_item(client, token, "D0001")
-    nonvegetarian = add_item(client, token, "D0002")
-
-    assert changed.status_code == 200
-    assert allowed.status_code == 200
-    assert not_jain_verified.status_code == 409
-    assert "not verified as Jain-compatible" in not_jain_verified.json()["detail"]["message"]
-    assert nonvegetarian.status_code == 409
-    assert len(
-        client.get("/api/cart", headers=auth_header(token)).json()["items"]
-    ) == 1
-
-
-def test_profile_change_revalidates_existing_cart_before_mutation_and_checkout(
-    client: TestClient,
-):
-    token = create_user(client, "changed-diet-cart@example.com")["access_token"]
-    assert update_profile(client, token, diet="nonveg").status_code == 200
-    assert add_item(client, token, "D0002").status_code == 200
-    assert update_profile(client, token, diet="veg").status_code == 200
-    headers = auth_header(token)
-
-    cart = client.get("/api/cart", headers=headers)
-    update_quantity = client.patch(
-        "/api/cart/items/D0002",
-        headers=headers,
+    updated = commerce_client.patch(
+        "/api/cart/items/DTEST",
+        headers=h,
         json={"quantity": 2},
     )
-    preview = client.post("/api/orders/preview", headers=headers, json={})
-    placement = place_order_with_confirmation(client, token)
-    unchanged_cart = client.get("/api/cart", headers=headers)
+    assert updated.status_code == 409
+    assert "DIET_CONFLICT" in updated.json()["detail"]
+    assert commerce_client.post("/api/orders/preview", headers=h).status_code == 409
+    failed_order = commerce_client.post(
+        "/api/orders",
+        headers=h,
+        json={
+            "confirmation_id": preview["confirmation_id"],
+            "confirmed": True,
+        },
+    )
+    assert failed_order.status_code == 409
+    assert commerce_client.get("/api/cart", headers=h).json()["items"]
 
-    assert cart.status_code == 200
-    assert cart.json()["items"][0]["dietary_allowed"] is False
-    assert "Vegetarian" in cart.json()["items"][0]["dietary_issue"]
-    assert update_quantity.status_code == 409
-    assert preview.status_code == 409
-    assert placement.status_code == 409
-    assert unchanged_cart.json()["items"][0]["quantity"] == 1
-    with fastapi_app.state.test_session() as db:
-        assert db.scalar(select(Order.id)) is None
-
-
-def test_changing_one_users_diet_does_not_change_another_users_cart(
-    client: TestClient,
-):
-    first = create_user(client, "first-diet@example.com")
-    second = create_user(client, "second-diet@example.com")
-    first_token = first["access_token"]
-    second_token = second["access_token"]
-    assert update_profile(client, first_token, diet="nonveg").status_code == 200
-    assert add_item(client, first_token, "D0002").status_code == 200
-    assert add_item(client, second_token, "D0001").status_code == 200
-
-    assert update_profile(client, first_token, diet="veg").status_code == 200
-    first_cart = client.get("/api/cart", headers=auth_header(first_token)).json()
-    second_cart = client.get("/api/cart", headers=auth_header(second_token)).json()
-
-    assert first_cart["items"][0]["dietary_allowed"] is False
-    assert second_cart["items"][0]["dietary_allowed"] is True
-    assert second_cart["items"][0]["dish_id"] == "D0001"
-
-
-def test_profile_budget_is_soft_and_requested_max_total_is_enforced(
-    client: TestClient,
-):
-    over_budget_user = create_user(client, "soft-budget@example.com")
-    capped_user = create_user(client, "hard-cap@example.com")
-    over_budget_token = over_budget_user["access_token"]
-    capped_token = capped_user["access_token"]
-    with fastapi_app.state.test_session.begin() as db:
-        db.get(Dish, "D0001").price = 600
-
-    over_budget_add = add_item(client, over_budget_token, "D0001")
-    over_budget_cart = client.get(
-        "/api/cart",
-        headers=auth_header(over_budget_token),
-    ).json()
-    assert over_budget_add.status_code == 200
-    assert over_budget_cart["profile_budget"] == 500
-    assert over_budget_cart["item_subtotal"] == 600
-    assert over_budget_cart["final_total"] == 600
-    assert over_budget_cart["within_budget"] is False
-    assert over_budget_cart["budget_delta"] == 100
-    assert over_budget_cart["items"][0]["over_profile_budget"] is True
-
-    rejected = client.post(
+    allergen_user = signup(commerce_client, "allergen-revalidate@example.com")
+    allergen_headers = headers(allergen_user["access_token"])
+    with commerce_client.app.state.test_session() as db:
+        db.get(User, allergen_user["user"]["id"]).allergens = ["milk"]
+        db.commit()
+    blocked = commerce_client.post(
         "/api/cart/items",
-        headers=auth_header(capped_token),
-        json={"dish_id": "D0001", "quantity": 1, "max_total": 500},
+        headers=allergen_headers,
+        json={"dish_id": "DOTHER", "quantity": 1},
     )
-    unchanged = client.get("/api/cart", headers=auth_header(capped_token)).json()
-    accepted_with_override = client.post(
+    assert blocked.status_code == 409
+    assert "ALLERGEN_CONFLICT" in blocked.json()["detail"]
+
+
+def test_invalid_dish_mixed_restaurant_and_ownership(commerce_client: TestClient):
+    first = signup(commerce_client, "first-cart@example.com")
+    second = signup(commerce_client, "second-cart@example.com")
+    h1 = headers(first["access_token"])
+    h2 = headers(second["access_token"])
+    assert commerce_client.post("/api/cart/items", headers=h1, json={"dish_id": "missing", "quantity": 1}).status_code == 404
+    assert commerce_client.post("/api/cart/items", headers=h1, json={"dish_id": "DTEST", "quantity": 1}).status_code == 200
+    assert commerce_client.post("/api/cart/items", headers=h1, json={"dish_id": "DOTHER", "quantity": 1}).status_code == 409
+    second_cart = commerce_client.get("/api/cart", headers=h2)
+    assert second_cart.status_code == 200
+    assert second_cart.json()["items"] == []
+
+
+def test_empty_closed_and_failed_checkout_keep_cart(commerce_client: TestClient):
+    auth = signup(commerce_client, "order@example.com")
+    h = headers(auth["access_token"])
+    empty_preview = commerce_client.post("/api/orders/preview", headers=h)
+    assert empty_preview.status_code == 400
+    assert empty_preview.json()["detail"] == "Cart is empty"
+    assert commerce_client.post("/api/orders", headers=h).status_code == 422
+    assert commerce_client.post(
         "/api/cart/items",
-        headers=auth_header(capped_token),
-        json={"dish_id": "D0001", "quantity": 1, "max_total": 600},
-    )
-    preview = client.post(
-        "/api/orders/preview",
-        headers=auth_header(capped_token),
-        json={"max_total": 600},
-    )
-
-    assert rejected.status_code == 409
-    assert rejected.json()["detail"]["code"] == "MAX_TOTAL_EXCEEDED"
-    assert unchanged["items"] == []
-    assert accepted_with_override.status_code == 200
-    assert accepted_with_override.json()["within_budget"] is False
-    assert accepted_with_override.json()["within_requested_cap"] is True
-    assert preview.status_code == 200
-    assert preview.json()["profile_budget"] == 500
-    assert preview.json()["requested_max_total"] == 600
-    assert preview.json()["within_budget"] is False
-    assert preview.json()["within_requested_cap"] is True
-    assert preview.json()["budget_delta"] == 100
-
-
-def test_rest_high_value_order_requires_two_explicit_approvals(
-    client: TestClient,
-):
-    user = create_user(client, "rest-high-value@example.com")
-    token = user["access_token"]
-    with fastapi_app.state.test_session.begin() as db:
-        db.get(Dish, "D0001").price = 2_100
-    assert add_item(client, token, "D0001").status_code == 200
-
-    preview = client.post(
-        "/api/orders/preview",
-        headers=auth_header(token),
-        json={},
-    )
-    confirmation_id = preview.json()["confirmation_id"]
-    approval_endpoint = "/api/orders/confirm"
-    placement = {
-        "confirmation_id": confirmation_id,
-        "confirmed": True,
-    }
-
-    high_first = client.post(
-        approval_endpoint,
-        headers=auth_header(token),
-        json={**placement, "approval_type": "high_value"},
-    )
-    no_approvals = client.post(
+        headers=h,
+        json={"dish_id": "DCLOSED", "quantity": 1},
+    ).status_code == 409
+    commerce_client.post("/api/cart/items", headers=h, json={"dish_id": "DTEST", "quantity": 1})
+    preview = commerce_client.post("/api/orders/preview", headers=h).json()
+    with commerce_client.app.state.test_session() as db:
+        closed = db.get(Restaurant, "RTEST")
+        closed.is_open = False
+        db.commit()
+    assert commerce_client.post("/api/orders/preview", headers=h).status_code == 409
+    failed_placement = commerce_client.post(
         "/api/orders",
-        headers=auth_header(token),
-        json=placement,
+        headers=h,
+        json={
+            "confirmation_id": preview["confirmation_id"],
+            "confirmed": True,
+        },
     )
-    standard = client.post(
-        approval_endpoint,
-        headers=auth_header(token),
-        json={**placement, "approval_type": "standard"},
+    assert failed_placement.status_code == 409
+    assert commerce_client.get("/api/cart", headers=h).json()["items"]
+
+
+def test_lifecycle_simulator_advances_multiple_due_stages(commerce_client: TestClient):
+    auth = signup(commerce_client, "lifecycle@example.com")
+    h = headers(auth["access_token"])
+    commerce_client.post(
+        "/api/cart/items",
+        headers=h,
+        json={"dish_id": "DTEST", "quantity": 1},
     )
-    missing_second = client.post(
+    preview = commerce_client.post("/api/orders/preview", headers=h).json()
+    placed = commerce_client.post(
         "/api/orders",
-        headers=auth_header(token),
-        json=placement,
+        headers=h,
+        json={"confirmation_id": preview["confirmation_id"], "confirmed": True},
     )
-    high_value = client.post(
-        approval_endpoint,
-        headers=auth_header(token),
-        json={**placement, "approval_type": "high_value"},
-    )
-    placed = client.post(
-        "/api/orders",
-        headers=auth_header(token),
-        json=placement,
-    )
+    order_id = placed.json()["id"]
+    with commerce_client.app.state.test_session() as db:
+        order = db.get(Order, order_id)
+        backdated = datetime.now(UTC) - timedelta(seconds=30)
+        order.created_at = backdated
+        if order.status_history:
+            order.status_history[0].changed_at = backdated
+        db.commit()
+        advanced = advance_order_lifecycle(db, order)
+        db.commit()
+        assert advanced == ["ACCEPTED", "PREPARING"]
 
-    assert preview.status_code == 200
-    assert preview.json()["requires_high_value_approval"] is True
-    assert high_first.status_code == 409
-    assert no_approvals.status_code == 409
-    assert standard.status_code == 200
-    assert standard.json()["standard_confirmed"] is True
-    assert standard.json()["high_value_confirmed"] is False
-    assert missing_second.status_code == 409
-    assert high_value.status_code == 200
-    assert high_value.json()["high_value_confirmed"] is True
-    assert placed.status_code == 201
-    assert placed.json()["final_total"] == 2_100
-
-
-def test_rest_order_placement_requires_a_preview_confirmation_id(
-    client: TestClient,
-):
-    token = create_user(client, "confirmation-id-required@example.com")[
-        "access_token"
+    tracked = commerce_client.get(f"/api/orders/{order_id}/status", headers=h).json()
+    assert tracked["status"] == "PREPARING"
+    assert [item["status"] for item in tracked["status_history"]] == [
+        "PLACED",
+        "ACCEPTED",
+        "PREPARING",
     ]
-    assert add_item(client, token, "D0001").status_code == 200
+    with commerce_client.app.state.test_session() as db:
+        db.get(Order, order_id).created_at = datetime.now(UTC) - timedelta(seconds=75)
+        db.commit()
+    events = commerce_client.get(
+        f"/api/orders/{order_id}/events",
+        headers=h,
+    )
+    assert events.status_code == 200
+    assert "event: order_status" in events.text
+    assert f'"id": "{order_id}"' in events.text
+    assert '"status": "DELIVERED"' in events.text
 
-    rejected = client.post(
+
+def test_successful_order_snapshot_cart_clear_and_ownership(commerce_client: TestClient):
+    first = signup(commerce_client, "first-order@example.com")
+    second = signup(commerce_client, "second-order@example.com")
+    h1 = headers(first["access_token"])
+    h2 = headers(second["access_token"])
+    commerce_client.post("/api/cart/items", headers=h1, json={"dish_id": "DTEST", "quantity": 2})
+    preview = commerce_client.post("/api/orders/preview", headers=h1)
+    assert preview.status_code == 200
+    assert preview.json()["item_subtotal"] == 500
+    assert preview.json()["final_total"] == 500
+    confirmation_id = preview.json()["confirmation_id"]
+    placed = commerce_client.post(
         "/api/orders",
-        headers=auth_header(token),
-        json={"confirmed": True},
+        headers=h1,
+        json={"confirmation_id": confirmation_id, "confirmed": True},
     )
-    cart = client.get("/api/cart", headers=auth_header(token)).json()
-    with fastapi_app.state.test_session() as db:
-        order_count = db.scalar(select(Order.id))
-
-    assert rejected.status_code == 409
-    assert rejected.json()["detail"]["code"] == "CONFIRMATION_REQUIRED"
-    assert cart["items"][0]["dish_id"] == "D0001"
-    assert order_count is None
-
-
-def test_multi_restaurant_cart_has_one_combined_checkout_and_order(
-    client: TestClient,
-):
-    token = create_user(client, "mixed@example.com")["access_token"]
-
-    first = add_item(client, token, "D0001")
-    second = add_item(client, token, "D0027")
-    removed_primary = client.delete(
-        "/api/cart/items/D0001",
-        headers=auth_header(token),
-    )
-    restored_item = add_item(client, token, "D0001")
-    cart = client.get("/api/cart", headers=auth_header(token))
-
-    assert first.status_code == 200
-    assert second.status_code == 200
-    assert removed_primary.status_code == 200
-    assert removed_primary.json()["restaurant_id"] == "R002"
-    assert restored_item.status_code == 200
-    assert len(cart.json()["restaurant_groups"]) == 2
-    assert {group["restaurant_id"] for group in cart.json()["restaurant_groups"]} == {
-        "R001",
-        "R002",
-    }
-    assert sum(
-        group["subtotal"] for group in cart.json()["restaurant_groups"]
-    ) == cart.json()["subtotal"]
-
-    preview = client.post(
-        "/api/orders/preview",
-        headers=auth_header(token),
-        json={},
-    )
-    placed = place_order_with_confirmation(client, token)
-    assert preview.status_code == 200
-    assert len(preview.json()["restaurant_groups"]) == 2
-    assert sum(
-        group["subtotal"] for group in preview.json()["restaurant_groups"]
-    ) == preview.json()["final_total"]
     assert placed.status_code == 201
-    assert len(placed.json()["restaurant_groups"]) == 2
-    assert {
-        item["restaurant_id"] for item in placed.json()["items"]
-    } == {"R001", "R002"}
-    assert placed.json()["final_total"] == preview.json()["final_total"]
+    order_id = placed.json()["id"]
+    assert placed.json()["items"][0]["dish_name"] == "Masala Dosa"
+    assert placed.json()["items"][0]["unit_price"] == 250
+    assert commerce_client.get("/api/cart", headers=h1).json()["items"] == []
 
-
-def test_cart_ownership_is_isolated(client: TestClient):
-    first = create_user(client, "first-cart@example.com")
-    second = create_user(client, "second-cart@example.com")
-    assert add_item(client, first["access_token"], "D0001").status_code == 200
-
-    response = client.get(
-        "/api/cart",
-        headers=auth_header(second["access_token"]),
-    )
-
-    assert response.status_code == 200
-    assert response.json()["items"] == []
-
-
-def test_rest_cart_mutation_invalidates_agent_pending(client: TestClient):
-    user = create_user(client, "pending-cart@example.com")
-    token = user["access_token"]
-    headers = auth_header(token)
-
-    with fastapi_app.state.test_session() as db:
-        db.add(
-            Conversation(
-                id="conversation-id",
-                user_id=user["user"]["id"],
-            )
-        )
-        db.commit()
-        store = PendingCheckoutStore(
-            PendingCheckoutEncryption(Fernet.generate_key().decode("ascii"))
-        )
-        pending = store.create(
-            db,
-            user_id=user["user"]["id"],
-            conversation_id="conversation-id",
-            confirmation_id="raw-confirmation",
-            preview={
-                "restaurant_id": "R001",
-                "delivery_address": "123 Test Street",
-                "items": [],
-                "item_subtotal": 0,
-                "delivery_fee": 0,
-                "final_total": 0,
-            },
-            expires_at=datetime.now(UTC) + timedelta(minutes=10),
-        )
-        store.claim_for_placement(
-            db,
-            pending=pending,
-            user_id=user["user"]["id"],
-            conversation_id="conversation-id",
-        )
-        pending_id = pending.id
-
-    mutation = client.post(
-        "/api/cart/items",
-        headers=headers,
-        json={"dish_id": "D0001", "quantity": 1},
-    )
-    assert mutation.status_code == 200
-
-    with fastapi_app.state.test_session() as db:
-        pending = db.get(PendingCheckout, pending_id)
-        assert pending is not None
-        assert pending.invalidated_at is not None
-        assert pending.claim_state == "INVALIDATED"
-
-
-@pytest.mark.parametrize(
-    "operation",
-    ["quantity", "remove", "clear", "address", "diet"],
-)
-def test_rest_cart_and_address_changes_invalidate_agent_pending(
-    client: TestClient,
-    operation: str,
-):
-    user = create_user(client, f"pending-{operation}@example.com")
-    token = user["access_token"]
-    headers = auth_header(token)
-    if operation in {"quantity", "remove", "clear"}:
-        assert client.post(
-            "/api/cart/items",
-            headers=headers,
-            json={"dish_id": "D0001", "quantity": 1},
-        ).status_code == 200
-
-    conversation_id = f"conversation-{operation}"
-    with fastapi_app.state.test_session() as db:
-        db.add(
-            Conversation(
-                id=conversation_id,
-                user_id=user["user"]["id"],
-            )
-        )
-        db.commit()
-        store = PendingCheckoutStore(
-            PendingCheckoutEncryption(Fernet.generate_key().decode("ascii"))
-        )
-        pending = store.create(
-            db,
-            user_id=user["user"]["id"],
-            conversation_id=conversation_id,
-            confirmation_id=f"raw-{operation}",
-            preview={
-                "restaurant_id": "R001",
-                "delivery_address": "123 Test Street",
-                "items": [],
-                "item_subtotal": 0,
-                "delivery_fee": 0,
-                "final_total": 0,
-            },
-            expires_at=datetime.now(UTC) + timedelta(minutes=10),
-        )
-        store.claim_for_placement(
-            db,
-            pending=pending,
-            user_id=user["user"]["id"],
-            conversation_id=conversation_id,
-        )
-        pending_id = pending.id
-        now = datetime.now(UTC)
-        confirmation = CheckoutConfirmation(
-            confirmation_hash=hash_confirmation_id(
-                f"confirmation-{operation}"
-            ),
-            user_id=user["user"]["id"],
-            restaurant_id="R001",
-            cart_snapshot={},
-            snapshot_hash="a" * 64,
-            delivery_address="123 Test Street",
-            item_subtotal=0,
-            delivery_fee=0,
-            final_total=0,
-            created_at=now,
-            expires_at=now + timedelta(minutes=10),
-        )
-        db.add(confirmation)
-        db.commit()
-        confirmation_id = confirmation.id
-
-    if operation == "quantity":
-        response = client.patch(
-            "/api/cart/items/D0001",
-            headers=headers,
-            json={"quantity": 2},
-        )
-    elif operation == "remove":
-        response = client.delete(
-            "/api/cart/items/D0001",
-            headers=headers,
-        )
-    elif operation == "clear":
-        response = client.delete("/api/cart", headers=headers)
-    elif operation == "diet":
-        response = client.put(
-            "/api/auth/me",
-            headers=headers,
-            json={"diet": "jain"},
-        )
-    else:
-        response = client.put(
-            "/api/auth/me",
-            headers=headers,
-            json={"address": "Changed address"},
-        )
-
-    assert response.status_code == 200
-    with fastapi_app.state.test_session() as db:
-        pending = db.get(PendingCheckout, pending_id)
-        assert pending is not None
-        db.refresh(pending)
-        assert pending.invalidated_at is not None
-        assert pending.claim_state == "INVALIDATED"
-        confirmation = db.get(CheckoutConfirmation, confirmation_id)
-        assert confirmation is not None
-        assert confirmation.invalidated_at is not None
-
-
-def test_empty_cart_preview_is_rejected(client: TestClient):
-    token = create_user(client, "empty@example.com")["access_token"]
-
-    response = client.post(
-        "/api/orders/preview",
-        headers=auth_header(token),
-        json={},
-    )
-
-    assert response.status_code == 400
-    assert response.json()["detail"] == "Cart is empty"
-
-
-def test_successful_order_placement_clears_cart_and_snapshots_prices(client: TestClient):
-    token = create_user(client, "order@example.com")["access_token"]
-    headers = auth_header(token)
-    assert add_item(client, token, "D0001", 2).status_code == 200
-
-    preview = client.post(
-        "/api/orders/preview",
-        headers=headers,
-        json={"address": "456 Preview Street"},
-    )
-    placed = place_order_with_confirmation(
-        client,
-        token,
-        address="456 Preview Street",
-    )
-    cart = client.get("/api/cart", headers=headers)
-
-    assert preview.status_code == 200
-    assert preview.json()["item_subtotal"] == 686
-    assert preview.json()["final_total"] == 686
-    assert placed.status_code == 201
-    assert placed.json()["status"] == "PLACED"
-    assert placed.json()["items"][0]["price"] == 343
-    assert placed.json()["items"][0]["subtotal"] == 686
-    assert cart.json()["items"] == []
-
-    with fastapi_app.state.test_session() as db:
-        dish = db.get(Dish, "D0001")
-        assert dish is not None
+    with commerce_client.app.state.test_session() as db:
+        dish = db.get(Dish, "DTEST")
         dish.price = 999
         db.commit()
+        order = db.get(Order, order_id)
+        assert order.items[0].unit_price == 250
+        assert order.items[0].subtotal == 500
+    assert commerce_client.get(f"/api/orders/{order_id}", headers=h2).status_code == 404
+    assert commerce_client.post(f"/api/orders/{order_id}/cancel", headers=h2).status_code == 404
 
-    order = client.get(
-        f"/api/orders/{placed.json()['id']}",
-        headers=headers,
+
+def test_saved_budget_requires_separate_acknowledgment(commerce_client: TestClient):
+    auth = signup(commerce_client, "high-value@example.com")
+    h = headers(auth["access_token"])
+    commerce_client.post(
+        "/api/cart/items",
+        headers=h,
+        json={"dish_id": "DTEST", "quantity": 3},
     )
-    assert order.json()["items"][0]["price"] == 343
 
+    preview = commerce_client.post("/api/orders/preview", headers=h).json()
+    assert preview["final_total"] == 750
+    assert preview["requires_high_value_confirmation"] is True
+    assert "saved budget" in preview["high_value_warning"]
 
-def test_order_timestamps_are_utc_and_legacy_sqlite_values_remain_readable(
-    client: TestClient,
-    monkeypatch,
-):
-    fixed_placed_at = datetime(2026, 12, 26, 10, 0, tzinfo=UTC)
+    rejected = commerce_client.post(
+        "/api/orders",
+        headers=h,
+        json={"confirmation_id": preview["confirmation_id"], "confirmed": True},
+    )
+    assert rejected.status_code == 409
+    assert "HIGH_VALUE_CONFIRMATION_REQUIRED" in rejected.json()["detail"]
+    assert commerce_client.get("/api/cart", headers=h).json()["items"]
 
-    class FixedDateTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            if tz:
-                return fixed_placed_at.astimezone(tz)
-            return fixed_placed_at.replace(tzinfo=None)
+    acknowledgment = commerce_client.post(
+        "/api/orders/acknowledge-high-value",
+        headers=h,
+        json={
+            "confirmation_id": preview["confirmation_id"],
+            "acknowledged": True,
+        },
+    )
+    assert acknowledgment.status_code == 200
+    assert acknowledgment.json()["acknowledged"] is True
 
-    monkeypatch.setattr(order_service, "datetime", FixedDateTime)
-    token = create_user(client, "order-timestamp@example.com")["access_token"]
-    headers = auth_header(token)
-    assert add_item(client, token, "D0001").status_code == 200
-
-    placed = place_order_with_confirmation(client, token)
+    placed = commerce_client.post(
+        "/api/orders",
+        headers=h,
+        json={"confirmation_id": preview["confirmation_id"], "confirmed": True},
+    )
     assert placed.status_code == 201
-    assert placed.json()["created_at"] == "2026-12-26T10:00:00Z"
-    assert placed.json()["updated_at"] == "2026-12-26T10:00:00Z"
+    assert commerce_client.get("/api/cart", headers=h).json()["items"] == []
 
-    historical_placed_at = datetime(2024, 6, 1, 9, 30)
-    historical_updated_at = datetime(2024, 6, 2, 10, 0)
-    with fastapi_app.state.test_session() as db:
-        order = db.get(Order, placed.json()["id"])
-        assert order is not None
-        order.created_at = historical_placed_at
-        order.updated_at = historical_updated_at
+
+def test_status_transitions_and_cancel_rules(commerce_client: TestClient):
+    auth = signup(commerce_client, "status@example.com")
+    h = headers(auth["access_token"])
+    commerce_client.post("/api/cart/items", headers=h, json={"dish_id": "DTEST", "quantity": 1})
+    with commerce_client.app.state.test_session() as db:
+        user = db.get(User, auth["user"]["id"])
+        _, confirmation_id = preview_confirmed_order(db, user)
         db.commit()
-        stored_placed_at = order.created_at
-        assert stored_placed_at.tzinfo is None
-
-    detail = client.get(
-        f"/api/orders/{placed.json()['id']}",
-        headers=headers,
+    placed = commerce_client.post(
+        "/api/orders",
+        headers=h,
+        json={"confirmation_id": confirmation_id, "confirmed": True},
     )
-    history = client.get("/api/orders", headers=headers)
-    tracking = client.get(
-        f"/api/orders/{placed.json()['id']}/track",
-        headers=headers,
-    )
-
-    assert detail.json()["created_at"] == "2024-06-01T09:30:00Z"
-    assert detail.json()["updated_at"] == "2024-06-02T10:00:00Z"
-    assert history.json()["items"][0]["created_at"] == "2024-06-01T09:30:00Z"
-    assert tracking.json()["updated_at"] == "2024-06-02T10:00:00Z"
-    with fastapi_app.state.test_session() as db:
-        persisted_order = db.get(Order, placed.json()["id"])
-        assert persisted_order is not None
-        assert persisted_order.created_at == stored_placed_at
-        assert persisted_order.updated_at == historical_updated_at
-
-
-def test_checkout_recalculates_price_changed_after_cart_addition(client: TestClient):
-    token = create_user(client, "price-change@example.com")["access_token"]
-    headers = auth_header(token)
-    assert add_item(client, token, "D0001").status_code == 200
-
-    with fastapi_app.state.test_session() as db:
-        dish = db.get(Dish, "D0001")
-        assert dish is not None
-        dish.price = 400
-        db.commit()
-
-    preview = client.post("/api/orders/preview", headers=headers, json={})
-    placed = place_order_with_confirmation(client, token)
-
-    assert preview.status_code == 200
-    assert preview.json()["item_subtotal"] == 400
-    assert placed.status_code == 201
-    assert placed.json()["item_subtotal"] == 400
-    assert placed.json()["items"][0]["price"] == 400
-
-
-def test_duplicate_order_submission_does_not_create_second_order(client: TestClient):
-    token = create_user(client, "duplicate@example.com")["access_token"]
-    headers = auth_header(token)
-    assert add_item(client, token, "D0001").status_code == 200
-
-    first = place_order_with_confirmation(client, token)
-    second = place_order_with_confirmation(client, token)
-
-    assert first.status_code == 201
-    assert second.status_code == 400
-    assert second.json()["detail"] == "Cart is empty"
-
-
-def test_database_rejects_inconsistent_order_snapshots(client: TestClient):
-    user = create_user(client, "snapshot-integrity@example.com")["user"]
-
-    with fastapi_app.state.test_session() as db:
-        db.add(
-            Order(
-                id="snapshot-order",
-                user_id=user["id"],
-                restaurant_id="R001",
-                status="PLACED",
-                item_subtotal=100,
-                delivery_fee=0,
-                final_total=101,
-                delivery_address="Test address",
-            )
-        )
-        with pytest.raises(IntegrityError):
-            db.commit()
-        db.rollback()
-
-        order = Order(
-            id="snapshot-order",
-            user_id=user["id"],
-            restaurant_id="R001",
-            status="PLACED",
-            item_subtotal=100,
-            delivery_fee=0,
-            final_total=100,
-            delivery_address="Test address",
-        )
-        db.add(order)
-        db.flush()
-        db.add(
-            OrderItem(
-                order_id=order.id,
-                dish_id="D0001",
-                restaurant_id="R001",
-                restaurant_name="Mango Leaf",
-                name="Test dish",
-                price=50,
-                quantity=2,
-                subtotal=101,
-            )
-        )
-        with pytest.raises(IntegrityError):
-            db.commit()
-
-
-def test_list_track_and_cancel_current_users_order(client: TestClient):
-    token = create_user(client, "cancel@example.com")["access_token"]
-    headers = auth_header(token)
-    assert add_item(client, token, "D0001").status_code == 200
-    placed = place_order_with_confirmation(client, token)
     order_id = placed.json()["id"]
+    assert commerce_client.get(f"/api/orders/{order_id}/status", headers=h).json()["status"] == "PLACED"
 
-    listed = client.get("/api/orders", headers=headers)
-    detail = client.get(f"/api/orders/{order_id}", headers=headers)
-    tracked = client.get(f"/api/orders/{order_id}/track", headers=headers)
-    cancelled = client.post(f"/api/orders/{order_id}/cancel", headers=headers)
-
-    assert placed.status_code == 201
-    assert listed.status_code == 200
-    assert listed.json()["total"] == 1
-    assert tracked.status_code == 200
-    assert tracked.json()["status"] == "PLACED"
-    assert detail.json()["lifecycle"] == tracked.json()["lifecycle"]
-    lifecycle = tracked.json()["lifecycle"]
-    assert (
-        lifecycle["current_status_description"]
-        == "Your order is waiting for restaurant acceptance."
-    )
-    assert lifecycle["next_expected_stage"] == "ACCEPTED"
-    assert lifecycle["is_delivered"] is False
-    assert lifecycle["is_cancelled"] is False
-    assert lifecycle["stages"][0]["occurred_at"].endswith("Z")
-    assert lifecycle["stages"][0]["is_current"] is True
-    assert lifecycle["stages"][1]["occurred_at"] is None
-    assert cancelled.status_code == 200
-    assert cancelled.json()["status"] == "CANCELLED"
-    assert cancelled.json()["lifecycle"]["is_cancelled"] is True
-    assert [
-        stage["status"]
-        for stage in cancelled.json()["lifecycle"]["completed_stages"]
-    ] == ["PLACED"]
+    with commerce_client.app.state.test_session() as db:
+        order = db.get(Order, order_id)
+        with pytest.raises(Exception):
+            transition_order_status(db, order, "DELIVERED")
+        transition_order_status(db, order, "ACCEPTED")
+        transition_order_status(db, order, "PREPARING")
+        transition_order_status(db, order, "OUT_FOR_DELIVERY")
+        transition_order_status(db, order, "DELIVERED")
+        with pytest.raises(Exception):
+            cancel_order(db, order)
 
 
-def test_failed_closed_restaurant_placement_does_not_clear_cart(client: TestClient):
-    token = create_user(client, "closed@example.com")["access_token"]
-    headers = auth_header(token)
-    assert add_item(client, token, "D0001").status_code == 200
-    assert add_item(client, token, "D0027").status_code == 200
+def test_stage_synced_eta_remaining_and_utc_timestamps(commerce_client: TestClient):
+    auth = signup(commerce_client, "stage-eta@example.com")
+    h = headers(auth["access_token"])
+    commerce_client.post("/api/cart/items", headers=h, json={"dish_id": "DTEST", "quantity": 1})
+    preview = commerce_client.post("/api/orders/preview", headers=h).json()
+    placed = commerce_client.post(
+        "/api/orders",
+        headers=h,
+        json={"confirmation_id": preview["confirmation_id"], "confirmed": True},
+    ).json()
+    order_id = placed["id"]
+    base_eta = placed["eta_minutes"]
+    assert base_eta is not None and base_eta > 0
 
-    with fastapi_app.state.test_session() as db:
-        restaurant = db.get(Restaurant, "R002")
-        assert restaurant is not None
-        restaurant.is_open = False
-        db.commit()
+    from app.services.commerce_service import serialize_order
 
-    placed = place_order_with_confirmation(client, token)
-    cart = client.get("/api/cart", headers=headers)
-
-    assert placed.status_code == 409
-    assert {item["dish_id"] for item in cart.json()["items"]} == {"D0001", "D0027"}
-
-
-def test_valid_and_invalid_status_transitions(client: TestClient):
-    token = create_user(client, "status@example.com")["access_token"]
-    headers = auth_header(token)
-    assert add_item(client, token, "D0001").status_code == 200
-    order_id = place_order_with_confirmation(client, token).json()["id"]
-
-    with fastapi_app.state.test_session() as db:
-        order = db.scalar(select(Order).where(Order.id == order_id))
-        assert order is not None
-        with pytest.raises(CommerceError) as invalid:
-            transition_order_status(
-                db,
-                order=order,
-                next_status=OrderStatus.PREPARING,
+    expected = [
+        ("PLACED", base_eta),
+        ("ACCEPTED", max(1, round(base_eta * 0.75))),
+        ("PREPARING", max(1, round(base_eta * 0.50))),
+        ("OUT_FOR_DELIVERY", max(1, round(base_eta * 0.20))),
+        ("DELIVERED", 0),
+    ]
+    with commerce_client.app.state.test_session() as db:
+        order = db.get(Order, order_id)
+        for index, (stage, expected_remaining) in enumerate(expected):
+            if index > 0:
+                transition_order_status(db, order, stage)
+            serialized = serialize_order(db, order)
+            assert serialized["status"] == stage
+            assert serialized["eta_remaining_minutes"] == expected_remaining
+            assert serialized["created_at"].utcoffset() == timedelta(0)
+            assert all(
+                entry["changed_at"].utcoffset() == timedelta(0)
+                for entry in serialized["status_history"]
             )
-        assert invalid.value.status_code == 409
-
-        transitioned = transition_order_status(
-            db,
-            order=order,
-            next_status=OrderStatus.ACCEPTED,
-        )
-        assert transitioned.status == OrderStatus.ACCEPTED
-        assert transitioned.lifecycle.stages[1].occurred_at is not None
-        assert (
-            transitioned.model_dump(mode="json")["lifecycle"]["stages"][1][
-                "occurred_at"
-            ].endswith("Z")
-        )
-
-
-def test_user_cannot_access_or_cancel_another_users_order(client: TestClient):
-    first = create_user(client, "owner@example.com")
-    second = create_user(client, "other@example.com")
-    assert add_item(client, first["access_token"], "D0001").status_code == 200
-    order_id = place_order_with_confirmation(
-        client,
-        first["access_token"],
-    ).json()["id"]
-
-    read = client.get(
-        f"/api/orders/{order_id}",
-        headers=auth_header(second["access_token"]),
-    )
-    cancel = client.post(
-        f"/api/orders/{order_id}/cancel",
-        headers=auth_header(second["access_token"]),
-    )
-
-    assert read.status_code == 404
-    assert cancel.status_code == 404
-
-
-def test_delivered_order_cannot_be_cancelled(client: TestClient):
-    token = create_user(client, "delivered@example.com")["access_token"]
-    headers = auth_header(token)
-    assert add_item(client, token, "D0001").status_code == 200
-    order_id = place_order_with_confirmation(client, token).json()["id"]
-
-    with fastapi_app.state.test_session() as db:
-        order = db.scalar(select(Order).where(Order.id == order_id))
-        assert order is not None
-        for status in (
-            OrderStatus.ACCEPTED,
-            OrderStatus.PREPARING,
-            OrderStatus.OUT_FOR_DELIVERY,
-            OrderStatus.DELIVERED,
-        ):
-            transition_order_status(db, order=order, next_status=status)
-
-    cancelled = client.post(
-        f"/api/orders/{order_id}/cancel",
-        headers=headers,
-    )
-    assert cancelled.status_code == 409

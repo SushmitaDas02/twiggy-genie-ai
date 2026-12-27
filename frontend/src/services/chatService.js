@@ -1,4 +1,4 @@
-import { API_BASE_URL, notifyUnauthorized } from "./api";
+import { API_BASE_URL, notifyUnauthorized, TOKEN_STORAGE_KEY } from "./api";
 
 const SENSITIVE_LABEL = String.raw`(?:password(?:[_ -]?hash)?|passwd|passphrase|secret|client[_ -]?secret|app[_ -]?secret|api[_ -]?key|apikey|access[_ -]?key|authorization|auth|bearer|refresh[_ -]?token|access[_ -]?token|token|private[_ -]?key|credentials?|(?:[a-z][a-z0-9]*[_ -])?confirmation[_ -]?id)`;
 const LABELED_SECRET = new RegExp(
@@ -101,7 +101,7 @@ export async function streamChat({ message, conversationId, signal, onEvent }) {
   const url = import.meta.env.DEV
     ? "/api/chat/stream"
     : `${API_BASE_URL}/api/chat/stream`;
-  const token = sessionStorage.getItem("twiggy_access_token");
+  const token = localStorage.getItem(TOKEN_STORAGE_KEY);
   if (!token) throw new Error("Please sign in to chat with Genie.");
 
   const response = await fetch(url, {

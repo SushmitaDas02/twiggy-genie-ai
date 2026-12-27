@@ -8,7 +8,6 @@ function speechRecognitionConstructor() {
 export function useSpeechToText({
   draft,
   enabled = true,
-  onFinal,
   onTranscript,
 }) {
   const [supported, setSupported] = useState(
@@ -21,14 +20,10 @@ export function useSpeechToText({
   const disposedRef = useRef(false);
   const draftRef = useRef(draft);
   const baseDraftRef = useRef("");
-  const latestTranscriptRef = useRef("");
-  const errorRef = useRef("");
   const onTranscriptRef = useRef(onTranscript);
-  const onFinalRef = useRef(onFinal);
 
   draftRef.current = draft;
   onTranscriptRef.current = onTranscript;
-  onFinalRef.current = onFinal;
 
   useEffect(() => {
     const Constructor = speechRecognitionConstructor();
@@ -48,7 +43,7 @@ export function useSpeechToText({
     recognition.onresult = (event) => {
       let finalTranscript = "";
       let interimTranscript = "";
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
+      for (let index = 0; index < event.results.length; index += 1) {
         const result = event.results[index];
         const text = result[0]?.transcript || "";
         if (result.isFinal) finalTranscript += text;
@@ -58,7 +53,6 @@ export function useSpeechToText({
       const recognized = `${finalTranscript}${interimTranscript}`.trim();
       const base = baseDraftRef.current.trim();
       const combined = [base, recognized].filter(Boolean).join(" ");
-      latestTranscriptRef.current = combined;
       onTranscriptRef.current(combined);
     };
     recognition.onerror = (event) => {
@@ -70,7 +64,6 @@ export function useSpeechToText({
         network: "Voice input is unavailable because of a network error.",
       };
       const message = messages[event.error] || "Voice input failed. Please try again.";
-      errorRef.current = message;
       setError(message);
       listeningRef.current = false;
       setListening(false);
@@ -79,9 +72,6 @@ export function useSpeechToText({
       if (disposedRef.current) return;
       listeningRef.current = false;
       setListening(false);
-      if (!errorRef.current && latestTranscriptRef.current.trim()) {
-        onFinalRef.current(latestTranscriptRef.current);
-      }
     };
 
     return () => {
@@ -109,17 +99,14 @@ export function useSpeechToText({
       return;
     }
 
-    errorRef.current = "";
     setError("");
     baseDraftRef.current = draftRef.current;
-    latestTranscriptRef.current = draftRef.current;
     try {
       recognition.start();
       listeningRef.current = true;
       setListening(true);
     } catch {
-      errorRef.current = "Voice input could not start. Please try again.";
-      setError(errorRef.current);
+      setError("Voice input could not start. Please try again.");
     }
   }
 

@@ -1,16 +1,34 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowRight, Bot, ChevronDown, Search, Sparkles } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 
 import { ErrorState, EmptyState } from "../components/Feedback";
 import { LoadingSkeleton } from "../components/LoadingSkeleton";
 import { RestaurantCard } from "../components/RestaurantCard";
+import { useAuth } from "../contexts/AuthContext";
+import { getUsualOrder } from "../services/orderService";
 import { listRestaurants } from "../services/restaurantService";
+import { SUPPORTED_CITIES } from "../utils/cities";
 
 const PAGE_SIZE = 20;
 const CITY_SEARCH_DELAY_MS = 300;
 
+function currentMealPeriod() {
+  const hour = Number(new Intl.DateTimeFormat("en-IN", {
+    hour: "2-digit",
+    hourCycle: "h23",
+    timeZone: "Asia/Kolkata",
+  }).format(new Date()));
+  if (hour >= 5 && hour < 11) return "breakfast";
+  if (hour >= 11 && hour < 16) return "lunch";
+  if (hour >= 16 && hour < 19) return "evening snacks";
+  if (hour >= 19 && hour < 23) return "dinner";
+  return "late-night";
+}
+
 export function HomePage() {
+  const { user, isAuthenticated } = useAuth();
+  const navigate = useNavigate();
   const [searchText, setSearchText] = useState("");
   const [filters, setFilters] = useState({
     search: "",
@@ -28,8 +46,33 @@ export function HomePage() {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [usual, setUsual] = useState(null);
+  const [usualLoading, setUsualLoading] = useState(false);
+  const [usualError, setUsualError] = useState("");
+  const [cityScope, setCityScope] = useState("home");
+  const [otherCity, setOtherCity] = useState("");
   const requestVersion = useRef(0);
   const cityWasEdited = useRef(false);
+  const mealPeriod = useMemo(currentMealPeriod, []);
+  const mealSuggestions = useMemo(() => ({
+    breakfast: ["Idli", "Dosa", "Poha"],
+    lunch: ["Thali", "Rice bowls", "Paneer curry"],
+    "evening snacks": ["Chaat", "Sandwiches", "Samosa"],
+    dinner: ["Biryani", "North Indian", "Noodles"],
+    "late-night": ["Biryani", "Comfort food", "Dosa"],
+  })[mealPeriod], [mealPeriod]);
+  const otherCities = useMemo(
+    () => SUPPORTED_CITIES.filter(
+      (city) => city.toLowerCase() !== user?.city?.trim().toLowerCase(),
+    ),
+    [user?.city],
+  );
+  const selectedOtherCity = otherCities.includes(otherCity)
+    ? otherCity
+    : otherCities[0] || "";
+  const restaurantCity = isAuthenticated && user?.city
+    ? cityScope === "home" ? user.city : selectedOtherCity
+    : debouncedCity.trim() || undefined;
 
   useEffect(() => {
     const timeout = window.setTimeout(
@@ -49,18 +92,18 @@ export function HomePage() {
     const price = Number(filters.price_band);
     return {
       search: filters.search || undefined,
-      city: debouncedCity.trim() || undefined,
+      city: restaurantCity || undefined,
       cuisine: filters.cuisine || undefined,
-      min_rating: filters.min_rating || undefined,
+      rating: filters.min_rating || undefined,
       vegetarian: filters.vegetarian ? true : undefined,
-      price_min: price || undefined,
-      price_max: price || undefined,
+      min_price: price || undefined,
+      max_price: price || undefined,
       page,
       page_size: PAGE_SIZE,
     };
   }, [
     filters.search,
-    debouncedCity,
+    restaurantCity,
     filters.cuisine,
     filters.min_rating,
     filters.vegetarian,
@@ -102,6 +145,34 @@ export function HomePage() {
     };
   }, [params, page, retryKey, cityQueryRevision]);
 
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setUsual(null);
+      setUsualLoading(false);
+      setUsualError("");
+      return undefined;
+    }
+    let active = true;
+    setUsualLoading(true);
+    setUsualError("");
+    getUsualOrder()
+      .then((result) => {
+        if (active) setUsual(result?.has_history ? result : null);
+      })
+      .catch((requestError) => {
+        if (active) {
+          setUsual(null);
+          setUsualError(requestError?.response?.data?.detail || "Your usual could not be loaded.");
+        }
+      })
+      .finally(() => {
+        if (active) setUsualLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated, user?.id]);
+
   function applySearch(event) {
     event.preventDefault();
     const nextSearch = searchText.trim();
@@ -130,6 +201,8 @@ export function HomePage() {
     setSearchText("");
     setItems([]);
     setPage(1);
+    setCityScope("home");
+    setOtherCity("");
     setFilters({
       search: "",
       city: "",
@@ -140,7 +213,26 @@ export function HomePage() {
     });
   }
 
-  const hasFilters = Object.values(filters).some(Boolean);
+  function changeCityScope(scope) {
+    if (cityScope === scope) return;
+    requestVersion.current += 1;
+    setLoading(true);
+    setItems([]);
+    setPage(1);
+    setCityScope(scope);
+  }
+
+  function changeOtherCity(city) {
+    if (selectedOtherCity === city) return;
+    requestVersion.current += 1;
+    setLoading(true);
+    setItems([]);
+    setPage(1);
+    setOtherCity(city);
+  }
+
+  const hasFilters = Object.values(filters).some(Boolean)
+    || Boolean(isAuthenticated && user?.city && cityScope === "other");
 
   return (
     <>
@@ -190,6 +282,37 @@ export function HomePage() {
         </div>
       </section>
 
+      <section aria-label="Meal suggestions" className="page-wrap flex flex-wrap gap-3 pt-5">
+        {mealSuggestions.map((suggestion) => (
+          <button
+            className="button-secondary"
+            key={suggestion}
+            onClick={() => navigate("/genie", {
+              state: { draft: `Suggest a profile-compatible ${suggestion.toLowerCase()} option for ${mealPeriod}.` },
+            })}
+            type="button"
+          >
+            {suggestion} for {mealPeriod}
+          </button>
+        ))}
+        {isAuthenticated && (
+          <button
+            className="button-secondary"
+            disabled={usualLoading || !usual}
+            onClick={() => navigate("/genie", {
+              state: { draft: `Help me order my usual, ${usual?.dish_name} from ${usual?.restaurant_name}.` },
+            })}
+            type="button"
+          >
+            {usualLoading
+              ? "Finding your usual…"
+              : usual
+                ? `Your usual · ${usual.dish_name}`
+                : usualError || "Your usual · No order history"}
+          </button>
+        )}
+      </section>
+
       <section className="page-wrap section-space" id="restaurants">
         <div className="section-heading">
           <div>
@@ -201,14 +324,55 @@ export function HomePage() {
         </div>
 
         <form aria-label="Restaurant filters" className="filter-bar" onSubmit={applySearch}>
-          <label className="filter-field">
-            <span>City</span>
-            <input
-              onChange={(event) => updateFilter("city", event.target.value)}
-              placeholder="Enter city"
-              value={filters.city}
-            />
-          </label>
+          {isAuthenticated && user?.city ? (
+            <>
+              <div className="filter-field">
+                <span>Restaurant city</span>
+                <div aria-label="Restaurant city scope" className="segmented-control">
+                  <button
+                    aria-pressed={cityScope === "home"}
+                    className={cityScope === "home" ? "segment-active" : ""}
+                    onClick={() => changeCityScope("home")}
+                    type="button"
+                  >
+                    My city
+                  </button>
+                  <button
+                    aria-pressed={cityScope === "other"}
+                    className={cityScope === "other" ? "segment-active" : ""}
+                    onClick={() => changeCityScope("other")}
+                    type="button"
+                  >
+                    Other city
+                  </button>
+                </div>
+                <small className="text-xs text-muted">
+                  {cityScope === "home" ? user.city : "Browse another supported city"}
+                </small>
+              </div>
+              {cityScope === "other" && (
+                <label className="filter-field">
+                  <span>Choose city</span>
+                  <select
+                    aria-label="Other city"
+                    onChange={(event) => changeOtherCity(event.target.value)}
+                    value={selectedOtherCity}
+                  >
+                    {otherCities.map((city) => <option key={city} value={city}>{city}</option>)}
+                  </select>
+                </label>
+              )}
+            </>
+          ) : (
+            <label className="filter-field">
+              <span>City</span>
+              <input
+                onChange={(event) => updateFilter("city", event.target.value)}
+                placeholder="Enter city"
+                value={filters.city}
+              />
+            </label>
+          )}
           <label className="filter-field">
             <span>Cuisine</span>
             <input

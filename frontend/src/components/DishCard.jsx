@@ -10,10 +10,15 @@ const DIET_LABEL = {
   nonveg: "Non-vegetarian",
 };
 
-export function DishCard({ dish, onAdd, adding = false }) {
+export function DishCard({
+  dish,
+  onAdd,
+  adding = false,
+  acceptingOrders = true,
+}) {
   const { isAuthenticated, user } = useAuth();
   const dietaryIssue = getDietaryRestrictionMessage(dish, user);
-  const unavailable = !dish.available || Boolean(dietaryIssue);
+  const unavailable = !dish.is_available || Boolean(dietaryIssue) || !acceptingOrders;
   return (
     <article className="dish-card">
       <div className="dish-mark" aria-hidden="true">
@@ -52,12 +57,17 @@ export function DishCard({ dish, onAdd, adding = false }) {
             <span className="ml-auto text-[11px] font-medium text-red-600">
               {dietaryIssue}
             </span>
-          ) : dish.available ? (
+          ) : dish.is_available ? (
             <span className="ml-auto inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
               <CircleCheck size={13} /> Available
             </span>
           ) : (
             <span className="ml-auto text-[11px] font-medium text-muted">Unavailable</span>
+          )}
+          {!acceptingOrders && (
+            <span className="ml-auto text-[11px] font-medium text-muted">
+              Restaurant not accepting orders
+            </span>
           )}
         </div>
       </div>

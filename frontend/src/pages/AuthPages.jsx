@@ -5,6 +5,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
 import { useToast } from "../contexts/ToastContext";
 import { getApiErrorMessage } from "../services/api";
+import { SUPPORTED_CITIES } from "../utils/cities";
 
 function AuthFrame({ children, eyebrow, title, description, footer }) {
   return (
@@ -129,7 +130,7 @@ export function SignupPage() {
     email: "",
     password: "",
     address: "",
-    city: "",
+    city: SUPPORTED_CITIES[0],
     diet: "veg",
     allergens: "",
     budget: "",
@@ -197,7 +198,9 @@ export function SignupPage() {
         <div className="form-grid-two">
           <label className="form-field" htmlFor="signup-city">
             <span>City</span>
-            <input autoComplete="address-level2" id="signup-city" onChange={update("city")} required value={form.city} />
+            <select autoComplete="address-level2" id="signup-city" onChange={update("city")} required value={form.city}>
+              {SUPPORTED_CITIES.map((city) => <option key={city} value={city}>{city}</option>)}
+            </select>
           </label>
           <label className="form-field" htmlFor="signup-diet">
             <span>Food preference</span>

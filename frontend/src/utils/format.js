@@ -17,13 +17,13 @@ export function priceBandLabel(value) {
 
 export function formatDate(
   value,
-  timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata",
+  timeZone = "Asia/Kolkata",
 ) {
   if (!value) return "Date unavailable";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "Date unavailable";
   try {
-    return new Intl.DateTimeFormat("en-IN", {
+    return `${new Intl.DateTimeFormat("en-IN", {
       day: "numeric",
       month: "short",
       year: "numeric",
@@ -31,7 +31,7 @@ export function formatDate(
       minute: "2-digit",
       hour12: true,
       timeZone,
-    }).format(date);
+    }).format(date)}${timeZone === "Asia/Kolkata" ? " IST" : ""}`;
   } catch (error) {
     if (error instanceof RangeError) return "Date unavailable";
     throw error;

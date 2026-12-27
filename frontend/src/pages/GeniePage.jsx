@@ -2,15 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   Bot,
-  Check,
   CircleStop,
   Mic,
   MessageSquarePlus,
   ShieldCheck,
   Sparkles,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
+import { useLocation } from "react-router-dom";
 
 import { ErrorState } from "../components/Feedback";
+import { LiveOrderProgress } from "../components/LiveOrderProgress";
 import { MarkdownMessage } from "../components/MarkdownMessage";
 import { OrderPreviewCard } from "../components/OrderPreviewCard";
 import { TracePanel } from "../components/TracePanel";
@@ -27,12 +30,16 @@ function newId() {
 }
 
 function updateTrace(traces, trace) {
-  const index = traces.findIndex((item) => item.sequence === trace.sequence);
+  const index = traces.findIndex((item) =>
+    (trace.id && item.id === trace.id)
+    || (trace.sequence != null && item.sequence === trace.sequence),
+  );
   if (index < 0) return [...traces, trace];
   return traces.map((item, current) => current === index ? trace : item);
 }
 
 export function GeniePage() {
+  const location = useLocation();
   const { token, user } = useAuth();
   const { refreshCart } = useCart();
   const {
@@ -43,15 +50,21 @@ export function GeniePage() {
     resetConversation,
   } = useGenieConversation();
   const { showToast } = useToast();
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(location.state?.draft || location.state?.suggestion || "");
   const [streaming, setStreaming] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [speechEnabled, setSpeechEnabled] = useState(false);
   const [pageError, setPageError] = useState("");
   const controllerRef = useRef(null);
   const inFlightRef = useRef(false);
   const mountedRef = useRef(false);
   const bottomRef = useRef(null);
   const inputRef = useRef(null);
+  const assistantTextRef = useRef("");
+  const cartRefreshRequestedRef = useRef(false);
+  const speechOutputSupported = typeof window !== "undefined"
+    && Boolean(window.speechSynthesis)
+    && typeof window.SpeechSynthesisUtterance === "function";
   const {
     error: voiceError,
     listening,
@@ -61,7 +74,6 @@ export function GeniePage() {
     draft,
     enabled: !streaming,
     onTranscript: setDraft,
-    onFinal: (text) => void sendMessage(text),
   });
 
   useEffect(() => {
@@ -91,10 +103,20 @@ export function GeniePage() {
     }
   }, [messages]);
 
+  useEffect(() => {
+    const suggestedDraft = location.state?.draft || location.state?.suggestion;
+    if (suggestedDraft) setDraft(suggestedDraft);
+  }, [location.key, location.state?.draft, location.state?.suggestion]);
+
+  useEffect(() => () => {
+    window.speechSynthesis?.cancel();
+  }, []);
+
   async function sendMessage(rawMessage) {
     const message = rawMessage.trim();
     if (!message || inFlightRef.current || !token) return;
 
+    const hasVisiblePendingPreview = messages.some((item) => item.confirmationRequired);
     inFlightRef.current = true;
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -117,6 +139,8 @@ export function GeniePage() {
     setStreaming(true);
     setPageError("");
     setConfirming(message === "Confirm order");
+    assistantTextRef.current = "";
+    cartRefreshRequestedRef.current = false;
 
     const updateAssistant = (transform) => {
       if (!mountedRef.current) return;
@@ -134,33 +158,39 @@ export function GeniePage() {
           const data = sanitizePublicValue(untrustedData);
           if (event === "message_start" && data.conversation_id && mountedRef.current) {
             setConversationId(data.conversation_id);
-          } else if (event === "assistant_delta") {
+          } else if (event === "text" || event === "assistant_delta") {
+            assistantTextRef.current += data.text || "";
             updateAssistant((item) => ({ ...item, content: item.content + (data.text || "") }));
           } else if (event === "tool_call") {
             updateAssistant((item) => ({
               ...item,
               traces: updateTrace(item.traces, {
-                sequence: data.sequence,
-                tool_name: data.tool_name,
+                id: data.id,
+                tool_name: data.name || data.tool_name,
                 arguments: data.arguments || {},
                 status: "running",
               }),
             }));
-          } else if (event === "tool_result" && data.trace) {
+          } else if (event === "tool_result") {
+            const result = data.result || data.trace?.result || {};
+            const trace = data.trace || {
+              id: data.id,
+              tool_name: data.name,
+              result,
+              status: result.error ? "tool_error" : "success",
+            };
             updateAssistant((item) => ({
               ...item,
-              traces: updateTrace(item.traces, data.trace),
+              traces: updateTrace(item.traces, trace),
             }));
-            if (
-              mountedRef.current
-              && data.trace.status === "success"
-              && [
-                "add_to_cart",
-                "remove_from_cart",
-                "set_cart_quantity",
-                "place_order",
-              ].includes(data.trace.tool_name)
-            ) {
+            if (mountedRef.current && !result.error && !cartRefreshRequestedRef.current && [
+              "add_to_cart",
+              "update_cart_item",
+              "remove_cart_item",
+              "clear_cart",
+              "stage_order_preview",
+            ].includes(data.name || trace.tool_name)) {
+              cartRefreshRequestedRef.current = true;
               void refreshCart().catch((refreshError) => {
                 if (mountedRef.current) {
                   setPageError(getApiErrorMessage(
@@ -176,8 +206,15 @@ export function GeniePage() {
               preview: data.preview,
               confirmationRequired: true,
             }));
-          } else if (event === "message_complete") {
-            if (!data.confirmation_required && data.order?.status) {
+          } else if (event === "meta" || event === "message_complete") {
+            if (data.conversation_id) setConversationId(data.conversation_id);
+            if (data.confirmation_required && data.preview) {
+              setMessages((current) => current.map((item) =>
+                item.confirmationRequired
+                  ? { ...item, preview: data.preview }
+                  : item,
+              ));
+            } else if (!data.confirmation_required && data.order?.id) {
               setMessages((current) => current.map((item) =>
                 item.confirmationRequired
                   ? { ...item, preview: null, confirmationRequired: false }
@@ -189,12 +226,36 @@ export function GeniePage() {
               content: data.response ?? item.content,
               traces: data.tool_traces || item.traces,
               preview: data.confirmation_required
-                ? (data.order || item.preview)
+                ? (hasVisiblePendingPreview ? null : data.preview || item.preview)
                 : null,
-              confirmationRequired: Boolean(data.confirmation_required),
+              confirmationRequired: Boolean(data.confirmation_required && !hasVisiblePendingPreview),
               status: "complete",
-              order: data.order?.status ? data.order : null,
+              order: data.order?.id ? data.order : null,
+              orders: data.orders || null,
             }));
+            if (
+              !cartRefreshRequestedRef.current
+              && (data.cart_action || data.cart || data.order?.id)
+            ) {
+              cartRefreshRequestedRef.current = true;
+              void refreshCart().catch((refreshError) => {
+                if (mountedRef.current) {
+                  setPageError(getApiErrorMessage(
+                    refreshError,
+                    "The cart changed, but its latest contents could not be loaded.",
+                  ));
+                }
+              });
+            }
+            if (speechEnabled && assistantTextRef.current.trim()) {
+              window.speechSynthesis?.cancel();
+              const utterance = new window.SpeechSynthesisUtterance(
+                assistantTextRef.current.trim(),
+              );
+              utterance.lang = "en-IN";
+              window.speechSynthesis?.speak(utterance);
+            }
+            if (data.error) setPageError(data.error);
           } else if (event === "error") {
             const messageText = data.message || "Genie couldn’t complete that request.";
             updateAssistant((item) => ({
@@ -240,7 +301,14 @@ export function GeniePage() {
     if (streaming) return;
     resetConversation();
     setPageError("");
+    window.speechSynthesis?.cancel();
     showToast("Started a new conversation.");
+  }
+
+  function toggleSpeechOutput() {
+    if (!speechOutputSupported) return;
+    if (speechEnabled) window.speechSynthesis.cancel();
+    setSpeechEnabled((enabled) => !enabled);
   }
 
   function submit(event) {
@@ -267,6 +335,17 @@ export function GeniePage() {
         </div>
         <div className="flex items-center gap-2">
           <span className="privacy-chip"><ShieldCheck size={14} /> Your choices stay yours</span>
+          {speechOutputSupported && (
+            <button
+              aria-label={speechEnabled ? "Turn voice replies off" : "Turn voice replies on"}
+              className="button-secondary icon-button"
+              onClick={toggleSpeechOutput}
+              title={speechEnabled ? "Voice replies on" : "Voice replies off"}
+              type="button"
+            >
+              {speechEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
+            </button>
+          )}
           <button
             aria-label="Start a new conversation"
             className="button-secondary icon-button"
@@ -330,16 +409,25 @@ export function GeniePage() {
                       {message.preview && (
                         <OrderPreviewCard
                           confirming={confirming || streaming}
+                          highValueAcknowledged={message.preview.high_value_acknowledged === true}
+                          onAcknowledge={message.confirmationRequired
+                            && message.preview.requires_high_value_confirmation
+                            && !message.preview.high_value_acknowledged
+                            ? () => void sendMessage("I acknowledge the high-value warning")
+                            : undefined}
                           onConfirm={message.confirmationRequired
-                            ? () => void sendMessage(
-                              message.preview?.requires_high_value_approval
-                              && message.preview?.standard_confirmed
-                                ? "Confirm high-value order"
-                                : "Confirm order",
-                            )
+                            ? () => void sendMessage("Confirm order")
                             : undefined}
                           preview={message.preview}
                         />
+                      )}
+                      {message.order?.id && (
+                        <div className="mt-3 space-y-2">
+                          <p className="text-xs font-semibold text-ink">
+                            Order #{String(message.order.id).slice(0, 8)}
+                          </p>
+                          <LiveOrderProgress initialOrder={message.order} />
+                        </div>
                       )}
                     </>
                   )}
@@ -360,7 +448,7 @@ export function GeniePage() {
           id="genie-message"
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Ask Genie about dinner…"
+          placeholder="Type a message..."
           ref={inputRef}
           rows={1}
           value={draft}

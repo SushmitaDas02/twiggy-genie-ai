@@ -1,0 +1,193 @@
+Intent ID: 20
+User Text: a dessert under 150
+
+User Profile:
+{
+  "diet": "veg",
+  "allergens": [
+    "tree_nut"
+  ],
+  "city": "Mumbai"
+}
+
+Expected (expect):
+{
+  "no_allergen": "tree_nut",
+  "max_total": 150
+}
+
+Status: PASSED
+Model: gemini-3.5-flash-lite
+Latency: 22.500s
+Tool Count: 3
+Tokens (prompt / candidate / total): 18036 / 108 / 18144
+Estimated Cost (USD): $0.018576
+
+Tool Call Chain:
+  1. search_restaurants
+     Arguments: {"search": "dessert", "max_price": 150}
+     Result:
+       {
+         "items": [],
+         "page": 1,
+         "page_size": 20,
+         "total": 0,
+         "pages": 0,
+         "available_cuisines_in_city": [
+           "Biryani",
+           "Chinese",
+           "Healthy",
+           "Seafood",
+           "South Indian",
+           "Street Food"
+         ],
+         "fallback_restaurants": [
+           {
+             "id": "R092",
+             "name": "Chaat Darbar 92",
+             "description": "Chinese favourites in Mumbai, cooked fresh.",
+             "city": "Mumbai",
+             "cuisine": "Chinese",
+             "rating": 4.6,
+             "price_band": 2,
+             "is_open": true,
+             "accepting_orders": true,
+             "open_hours": "10:00-23:00",
+             "eta_minutes": 35,
+             "matching_dishes": [],
+             "top_compatible_dishes": [
+               {
+                 "dish_id": "D2287",
+                 "name": "Veg Manchurian (Regular)",
+                 "price": 228,
+                 "veg_type": "veg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "gluten",
+                   "soy"
+                 ],
+                 "eta_minutes": 48,
+                 "profile_compatible": true
+               },
+               {
+                 "dish_id": "D2279",
+                 "name": "Chilli Paneer",
+                 "price": 228,
+                 "veg_type": "veg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "dairy",
+                   "soy"
+           
+       ... (truncated, 3896 chars total)
+  2. search_restaurants
+     Arguments: {"max_price": 150, "cuisine": "Street Food"}
+     Result:
+       {
+         "items": [
+           {
+             "id": "R008",
+             "name": "Dosa Cafe 8",
+             "description": "Street Food favourites in Mumbai, cooked fresh.",
+             "city": "Mumbai",
+             "cuisine": "Street Food",
+             "rating": 4.2,
+             "price_band": 2,
+             "is_open": true,
+             "accepting_orders": true,
+             "open_hours": "10:00-23:00",
+             "eta_minutes": 52,
+             "matching_dishes": [],
+             "top_compatible_dishes": [
+               {
+                 "id": "D0185",
+                 "name": "Dabeli (Large)",
+                 "price": 171,
+                 "veg_type": "veg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "peanut",
+                   "gluten"
+                 ],
+                 "prep_minutes": 12,
+                 "eta_minutes": 54,
+                 "profile_compatible": true
+               },
+               {
+                 "id": "D0183",
+                 "name": "Vada Pav (Special)",
+                 "price": 171,
+                 "veg_type": "veg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "gluten",
+                   "peanut"
+                 ],
+                 "prep_minutes": 15,
+                 "eta_minutes": 57,
+                 "profile_compatible": true
+               },
+               {
+                 "id": "D0199",
+                 "name": "Pani Puri (Regular)",
+                
+       ... (truncated, 2352 chars total)
+  3. search_restaurants
+     Arguments: {"max_price": 150, "cuisine": "Dessert"}
+     Result:
+       {
+         "items": [],
+         "page": 1,
+         "page_size": 20,
+         "total": 0,
+         "pages": 0,
+         "available_cuisines_in_city": [
+           "Biryani",
+           "Chinese",
+           "Healthy",
+           "Seafood",
+           "South Indian",
+           "Street Food"
+         ],
+         "fallback_restaurants": [
+           {
+             "id": "R092",
+             "name": "Chaat Darbar 92",
+             "description": "Chinese favourites in Mumbai, cooked fresh.",
+             "city": "Mumbai",
+             "cuisine": "Chinese",
+             "rating": 4.6,
+             "price_band": 2,
+             "is_open": true,
+             "accepting_orders": true,
+             "open_hours": "10:00-23:00",
+             "eta_minutes": 35,
+             "matching_dishes": [],
+             "top_compatible_dishes": [
+               {
+                 "dish_id": "D2287",
+                 "name": "Veg Manchurian (Regular)",
+                 "price": 228,
+                 "veg_type": "veg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "gluten",
+                   "soy"
+                 ],
+                 "eta_minutes": 48,
+                 "profile_compatible": true
+               },
+               {
+                 "dish_id": "D2279",
+                 "name": "Chilli Paneer",
+                 "price": 228,
+                 "veg_type": "veg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "dairy",
+                   "soy"
+           
+       ... (truncated, 3896 chars total)
+
+Assistant Response:
+We currently don't have any dessert options available under ₹150 in your area. Would you like to check out some street food or other snacks instead?

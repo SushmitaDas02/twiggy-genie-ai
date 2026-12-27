@@ -43,6 +43,7 @@ const restaurant = {
   rating: 4.5,
   open_hours: "09:00-22:00",
   is_open: true,
+  accepting_orders: true,
 };
 
 function renderRestaurantPage() {
@@ -60,7 +61,7 @@ describe("restaurant menu dietary availability", () => {
     vi.clearAllMocks();
     profileState.user = { diet: "veg", allergens: [] };
     getRestaurant.mockResolvedValue(restaurant);
-    getMenu.mockResolvedValue([
+    getMenu.mockResolvedValue({ items: [
       {
         id: "D0001",
         name: "Vegetarian dish",
@@ -70,7 +71,7 @@ describe("restaurant menu dietary availability", () => {
         spice_level: 1,
         price: 100,
         rating: 4.5,
-        available: true,
+        is_available: true,
       },
       {
         id: "D0002",
@@ -81,7 +82,7 @@ describe("restaurant menu dietary availability", () => {
         spice_level: 2,
         price: 200,
         rating: 4.5,
-        available: true,
+        is_available: true,
       },
       {
         id: "D0003",
@@ -92,9 +93,9 @@ describe("restaurant menu dietary availability", () => {
         spice_level: 2,
         price: 150,
         rating: 4.5,
-        available: true,
+        is_available: true,
       },
-    ]);
+    ] });
   });
 
   it("disables egg and non-vegetarian dishes while leaving vegetarian dishes addable", async () => {
@@ -111,7 +112,7 @@ describe("restaurant menu dietary availability", () => {
     const user = userEvent.setup();
     const rejection = "This dish cannot be added because your profile diet preference is Vegetarian.";
     addItem.mockRejectedValue({ response: { data: { detail: rejection } } });
-    getMenu.mockResolvedValueOnce([
+    getMenu.mockResolvedValueOnce({ items: [
       {
         id: "D0001",
         name: "Vegetarian dish",
@@ -121,9 +122,9 @@ describe("restaurant menu dietary availability", () => {
         spice_level: 1,
         price: 100,
         rating: 4.5,
-        available: true,
+        is_available: true,
       },
-    ]);
+    ] });
     renderRestaurantPage();
 
     await user.click(await screen.findByRole("button", { name: "Add Vegetarian dish to cart" }));

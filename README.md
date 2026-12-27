@@ -15,34 +15,27 @@ MCP Python server using streamable HTTP.
 - User signup, login, and authenticated profile management
 - Argon2id password hashing and expiring JWT access tokens
 - Fresh evaluation users from `POST /api/eval/token`
-- Restaurant discovery, detail, and menu APIs
-- Case-insensitive partial city search with debounced Explore requests
-- Authenticated multi-restaurant cart add, update, remove, view, and clear operations
-- Backend-calculated checkout preview and order placement
-- One combined checkout/order with restaurant-group subtotals and per-item restaurant snapshots
-- Order listing, detail, tracking, cancellation, and lifecycle transitions
-- Durable backend order lifecycle simulation with per-stage UTC timestamps
-- Order-item price snapshots and cart clearing after successful placement
-- Authenticated MCP Streamable HTTP server at `/mcp`
-- MCP tools for restaurant search, menu retrieval, cart, checkout preview,
-  confirmed order placement, tracking, and cancellation
-- Gemini-powered authenticated chat agent using only MCP tools
-- Persisted, user-owned conversations and message history
-- Deterministic explicit checkout approval with encrypted pending confirmation IDs
-- Profile-budget reporting, explicit maximum-total enforcement, and a separate
-  second approval for orders above ₹2,000
-- Canonicalized, fresh, user-scoped evaluation tokens and a live evaluation runner
+- Restaurant discovery and menu filtering
+- Authenticated carts, checkout previews, orders, and simulated lifecycle tracking
+- City-defaulted user coordinates and distance/preparation-based delivery ETA
+- Deterministic diet/allergen cart guardrails and high-value checkout acknowledgment
+- Typed authenticated MCP tools for discovery, menus, cart edits, checkout, order
+  tracking, and safe usual-order suggestions
+- Gemini-powered streaming chat with live tool traces, voice input/output, and
+  persisted, user-owned conversations
 
 ## Technology stack
 
 - React, Vite, JavaScript, Tailwind CSS
 - Python, FastAPI, SQLAlchemy, Pydantic
-- Google Gemini via `google-genai`
+- Google Gemini via `google-genai` (model selected with `GEMINI_MODEL`)
 - Official MCP Python SDK with streamable HTTP
 - SQLite locally and PostgreSQL in production
 - Pytest and Python evaluation scripts
 
 ## Local setup
+
+Use two terminals. The backend reads the repository-root `.env`.
 
 ```powershell
 cd backend
@@ -50,39 +43,26 @@ python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 copy ..\.env.example ..\.env
-python seed_database.py --reset
+```
+
+Set `JWT_SECRET_KEY` in `.env` to a generated value of at least 32 bytes. For
+Genie checkout previews, also set a persistent Fernet key as
+`CHECKOUT_CONFIRMATION_ENCRYPTION_KEY`:
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Copy the generated values into `.env`; do not commit them. Seed an empty local
+database once, then start the API:
+
+```powershell
+python seed_database.py
 uvicorn app.main:app --reload
 ```
 
-From the repository root, open a second terminal and start the durable
-simulator:
-
-```powershell
-cd backend
-python -m app.services.order_simulator
-```
-
-The simulator is required; starting only FastAPI leaves orders at `PLACED`.
-The API does not spawn an in-process simulator. Run one dedicated simulator
-process per database deployment; it polls persisted orders and uses conditional
-database updates, so restarts retain progress and overlapping workers cannot
-apply the same transition twice. API and simulator startup logs include the
-same non-secret database target ID when they use the same configured database.
-Simulator logs also report eligible-order counts, committed transitions, and
-recoverable failures without logging credentials or checkout confirmation IDs.
-Stop it with `Ctrl+C`. A combined order pauses while any included restaurant is
-closed or unavailable; restaurant groups share one order-level lifecycle.
-
-Relative SQLite URLs such as `sqlite:///./twiggy.db` resolve against the
-repository's `backend/` directory, not the terminal's current directory. The API
-and simulator therefore open the same local database even if launched from
-different working directories. Both read the same root/backend `.env` files and
-process environment.
-
-## Frontend setup
-
-The React/Vite client is in `frontend/` and consumes the existing authenticated
-FastAPI endpoints. Start the backend first, then in another PowerShell window:
+In a second terminal:
 
 ```powershell
 cd frontend
@@ -91,52 +71,44 @@ copy .env.example .env
 npm run dev
 ```
 
-`VITE_API_BASE_URL` is optional for local development; it defaults to
-`http://127.0.0.1:8000`, and API failures are shown in the UI when the backend
-is offline. Set it in `frontend/.env` to use another backend origin. For
-deployment, serve the frontend and API on the same origin through a reverse
-proxy, or configure an explicit trusted CORS policy in the API deployment; the
-backend does not enable permissive CORS by default. Only public API URLs belong
-in `VITE_` variables—never put Gemini keys, JWT signing secrets, or other
-credentials in frontend configuration.
-
-The client supports restaurant search and menus, signup/login, backend cart
-management, explicit preview-then-place checkout, Genie SSE chat and sanitized
-tool traces, order status and cancellation, and profile preferences. See
-[`frontend/README.md`](frontend/README.md) for the UI, test, and event details.
+The local Vite origin is `http://localhost:5173`, the API is
+`http://localhost:8000`, and MCP is `http://localhost:8000/mcp/`. MCP and CORS
+development allowlists are exact localhost origins/hosts derived from `PORT`;
+they are not wildcard entries. `VITE_API_BASE_URL` defaults locally and must be
+set explicitly for production builds.
 
 ## Environment variables
 
-See `.env.example`. Never commit real API keys or secrets.
+The root `.env.example` contains local defaults and every setting the app uses.
+The deployment platform must provide the production values directly; do not
+copy real secrets into the repository.
 
-Agent settings:
+| Variable | Production value / purpose |
+| --- | --- |
+| `APP_ENV` | `production`; enables strict startup validation. |
+| `PORT` | Supplied by Render; Uvicorn binds to this port. |
+| `DATABASE_URL` | Neon PostgreSQL URL. The app selects psycopg v3 and adds `sslmode=require` if none is present. |
+| `JWT_SECRET_KEY` | Secret, random value of at least 32 bytes. |
+| `JWT_ALGORITHM` | Keep `HS256` unless token issuance and all verifiers are changed together. |
+| `GEMINI_API_KEYS` | Secret comma-separated Gemini keys; `GEMINI_API_KEY` remains a backward-compatible optional key. |
+| `GEMINI_MODEL` | Defaults to `gemini-3.5-flash-lite`. |
+| `CHECKOUT_CONFIRMATION_ENCRYPTION_KEY` | Secret Fernet key; keep stable and back it up with the database. |
+| `CONFIRMATION_EXPIRY_SECONDS` | Preview lifetime; defaults to `900`. |
+| `MCP_URL` | Optional internal MCP URL. Blank uses `http://127.0.0.1:$PORT/mcp/` within the same Render process. |
+| `MCP_ALLOWED_HOSTS` | Comma-separated exact public backend hostnames; include the Render hostname and any custom backend domain. |
+| `MCP_ALLOWED_ORIGINS` | Explicit HTTPS origins permitted by MCP transport security (normally the deployed frontend origin). |
+| `MCP_ISSUER_URL` | Public HTTPS backend origin advertised by MCP protected-resource metadata. |
+| `MCP_RESOURCE_SERVER_URL` | Public HTTPS MCP URL, e.g. `https://<backend-host>/mcp/`. |
+| `CORS_ALLOWED_ORIGINS` | Explicit HTTPS frontend origins; add each Vercel/custom frontend domain. |
+| `STORE_SIMULATED_TIME` | Must be `real` in production; development defaults to deterministic `13:00` IST. |
+| `VITE_API_BASE_URL` | Public Render API origin, e.g. `https://<backend-host>`; configure as a Vercel build environment variable. |
 
-- `GEMINI_API_KEY`: required for live Gemini calls; regular tests use mocks.
-- `GEMINI_MODEL`: Gemini model name, default `gemini-3.5-flash-lite`.
-- `GEMINI_TIMEOUT_SECONDS`: Gemini request timeout.
-- `GEMINI_MAX_TOOL_ITERATIONS`: maximum sequential Gemini tool-call iterations.
-- `GEMINI_MAX_TOOL_CALLS`: maximum total MCP tool calls attempted per chat turn.
-- `AGENT_CLAIM_LEASE_SECONDS`: bounded durable checkout-claim lease (10–900
-  seconds; default 120). A lost MCP response stays claimed until the lease
-  expires, after which an explicit retry reconciles using the persisted MCP
-  confirmation and returns an existing order rather than creating a duplicate.
-- `MCP_SERVER_URL`: Streamable HTTP MCP endpoint, default `/mcp`.
-- `CHECKOUT_CONFIRMATION_ENCRYPTION_KEY`: dedicated Fernet key for pending
-  confirmation IDs. Generate it independently from JWT and Gemini secrets.
-- Restart the API after changing `.env`; settings are loaded when the process
-  starts. The API startup log reports the configured Gemini model name.
-- `ORDER_ACCEPT_DELAY_SECONDS`, `ORDER_PREPARING_DELAY_SECONDS`,
-  `ORDER_DISPATCH_DELAY_SECONDS`, and `ORDER_DELIVERY_DELAY_SECONDS`: delays
-  between order stages (defaults 15, 30, 60, and 90 seconds). Values must be
-  non-negative; tune them for realistic production fulfillment.
-- `ORDER_SIMULATOR_POLL_SECONDS`: simulator polling interval (default 1 second,
-  must be positive).
-
-Generate a Fernet key with:
-
-```powershell
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-```
+Production startup rejects missing Gemini/encryption configuration, SQLite or
+non-psycopg databases, non-HTTPS public MCP URLs/origins, wildcard hosts/origins,
+and non-real simulated store time. MCP itself stays mounted in the FastAPI
+process; no separate MCP service is needed. The MCP SDK advertises the configured
+public resource URLs while Genie uses the internal loopback URL to avoid a
+public network round-trip.
 
 ## Database seeding
 
@@ -144,25 +116,18 @@ The seeder reads the official JSON dataset preserved in `dataset/`:
 
 ```powershell
 cd backend
-python seed_database.py --reset
+python seed_database.py
 ```
 
 The seeding is reproducible and retains the official ids, including `R001` and
-`D0001`.
+`D0001`. The default command refuses to overwrite a populated database. Use
+`--reset` only for disposable local data; never use it against production.
 
 ## Test instructions
 
 ```powershell
 cd backend
 pytest -q
-```
-
-The regular suite uses mocked Gemini responses and does not require a paid API
-call. A real Gemini integration test is optional:
-
-```powershell
-$env:GEMINI_API_KEY="..."
-pytest tests/test_agent_real_optional.py -q
 ```
 
 ## Authentication API
@@ -209,19 +174,6 @@ Invalid credentials return `401`.
 
 Send the token as `Authorization: Bearer <access_token>`. Profiles are selected
 from the token's subject; clients cannot choose another user's profile id.
-Dietary and allergen restrictions are read from this current database profile.
-Profile changes invalidate outstanding checkout confirmations and cause the
-frontend cart to refresh its restriction status.
-
-Cart additions, quantity updates, checkout previews, and order placement enforce
-the profile on the backend. `veg` permits only verified `veg` dishes;
-`eggetarian` permits `veg` and verified `egg` dishes; `jain` requires both
-`veg_type=veg` and `jain_friendly=true`; `nonveg` permits known dataset
-classifications. Every diet still rejects matching profile allergens. Missing
-or unknown classifications are rejected. The official dataset's `veg_type`
-field, not a dish name, is authoritative. Existing cart items remain visible
-after a profile change, are marked with the reason they are restricted, and
-must be removed before checkout.
 
 ### Obtain an evaluation token
 
@@ -231,356 +183,249 @@ must be removed before checkout.
 {"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}
 ```
 
-The endpoint creates a new, distinct user for every request and returns exactly
-`{"token":"JWT_ACCESS_TOKEN"}`. Use that token as a bearer token with authenticated
-API/MCP operations. The generated user has no public signup credentials.
+All fields are optional. Defaults are `diet="veg"`, `allergens=[]`,
+`city="Bengaluru"`, and `budget=2000`; explicit `null` city/budget values use
+the same defaults because persisted profiles require both values. The endpoint
+creates a new, distinct user for every request and returns exactly
+`{"token":"JWT_ACCESS_TOKEN"}`. This standard access token works with authenticated
+API, chat, and MCP operations. The generated user has no public signup credentials.
 
-## Conversational chat API
+## MCP client configuration
 
-`POST /api/chat` requires `Authorization: Bearer <JWT>`. The request accepts an
-optional `conversation_id` and a required message:
+The official MCP SDK server is mounted in FastAPI at `/mcp/`. The endpoint requires
+`Authorization: Bearer <JWT_ACCESS_TOKEN>` and resolves the active user from the
+existing JWT subject. Missing, malformed, expired, or inactive-user credentials
+are rejected.
 
-```json
-{
-  "conversation_id": "optional-existing-conversation-id",
-  "message": "Find me a vegetarian dinner under 500"
-}
-```
-
-The response contains the conversation ID, assistant text, and optional
-structured cart/order data and sanitized tool traces:
-
-```json
-{
-  "conversation_id": "uuid",
-  "response": "I found...",
-  "confirmation_required": false,
-  "input_tokens": 0,
-  "output_tokens": 0,
-  "cart": null,
-  "order": null,
-  "pending_confirmation_expires_at": null,
-  "tool_traces": []
-}
-```
-
-Conversation history is stored per authenticated user. A client cannot read or
-continue another user's conversation. A new conversation starts with empty
-history and no pending checkout.
-
-The agent uses the official `google-genai` SDK and discovers the twelve MCP tools
-from `/mcp`. It forwards the current request's bearer token to the MCP client.
-The MCP client validates tool names and JSON arguments before execution.
-
-### Streaming chat
-
-`POST /api/chat/stream` accepts the same authenticated request body as
-`POST /api/chat` and returns Server-Sent Events (`Content-Type:
-text/event-stream`). It uses Gemini's incremental `generate_content_stream`
-API; assistant text is not synthesized by splitting a completed response.
-Every event is encoded as `event: <name>` followed by one JSON `data:` line and
-a blank line:
-
-```text
-event: assistant_delta
-data: {"text":"I found two options."}
-
-```
-
-Event data:
-
-- `message_start`: `{"conversation_id":"..."}`
-- `assistant_delta`: `{"text":"..."}` (incremental, secret-redacted text)
-- `tool_call`: `{"sequence":1,"tool_name":"search_restaurants","arguments":{...}}`
-- `tool_result`: `{"trace":{...}}`
-- `checkout_preview`: `{"preview":{...}}` (confirmation ID omitted)
-- `message_complete`: the same response shape as `POST /api/chat`, including
-  `tool_traces`
-- `error`: a generic, sanitized `{"code":"...","message":"..."}` terminal event
-
-`tool_traces` represent actual MCP attempts, not unexecuted Gemini proposals.
-Each trace has `sequence`, `tool_name`, redacted `arguments`, `status`
-(`success`, `tool_error`, or `transport_error`), optional sanitized
-`result_summary`/`error`, and `duration_ms`. Traces omit raw tool output,
-authorization data, and checkout confirmation IDs. The SSE `tool_result` event
-and the final JSON/`message_complete` trace use the same schema. Traces are
-returned only in the authenticated request's response; they are not stored in a
-separate cross-user trace collection.
-
-Clients should render `assistant_delta` text as it arrives and display tool
-traces as compact activity entries (tool name, status, and safe summary), not
-as executable arguments.
-
-### Historical conversation secret cleanup
-
-New messages are redacted before persistence, and legacy messages loaded into
-Gemini history are scrubbed before model input. To proactively scrub all
-existing message rows—including rows older than the normal history window—run
-this local maintenance command from `backend/` with database access:
-
-```powershell
-python -m app.agent.history_cleanup --batch-size 500
-```
-
-The command updates only changed message content, commits each bounded batch,
-and prints aggregate counts only. It is safe to rerun after an interruption.
-Completion can be checked by rerunning it: the second run should report the
-same number of processed rows and `redacted 0`. If a batch fails, the command
-exits with an error and that batch is rolled back; rerun it after addressing
-the database error. No public cleanup endpoint is provided.
-
-### Agent checkout consent
-
-The agent follows the existing MCP checkout sequence:
-
-1. `view_cart`
-2. `preview_order`
-3. Present actual preview details
-4. Wait for a subsequent explicit approval
-5. For totals above ₹2,000, record the standard approval and wait for a separate
-   high-value approval
-6. Call `place_order` with `confirmed: true`
-
-The backend deterministically recognizes exact whole-message approvals and does
-not trust Gemini to decide consent. A high-value order requires a distinct
-second approval in addition to the standard checkout approval.
-
-The raw MCP confirmation ID is encrypted with Fernet and stored in
-`pending_checkouts`. Only a SHA-256 verification hash and sanitized preview JSON
-are stored separately. The raw ID is never returned by `/api/chat`, written to
-conversation history, or passed to Gemini. On explicit approval, the backend
-decrypts the ID, verifies the hash, and passes it to MCP `place_order`.
-
-The agent records an atomic, database-backed claim with a bounded lease before
-placement. A lost MCP response leaves that claim reserved until its lease
-expires. Recovery retries the same confirmation: if MCP already committed the
-order, it returns the existing owner-scoped order linked to that consumed
-confirmation; otherwise MCP revalidates the original checkout snapshot before
-creating an order. It never creates a second order for the same confirmation.
-
-Missing or invalid encryption keys, corrupted ciphertext, expired previews,
-consumed confirmations, cart/address changes, and cross-user previews are
-rejected safely.
-
-## Commerce API
-
-All cart and order operations require `Authorization: Bearer <access_token>`.
-The authenticated JWT user owns every cart and order operation; client-supplied
-user ids are never accepted.
-
-### Restaurants and menus
-
-- `GET /api/restaurants` supports `search`, `city`, `cuisine`, `min_rating`,
-  `vegetarian`, `price_min`, `price_max`, `page`, and `page_size`.
-- `GET /api/restaurants/{restaurant_id}` returns a restaurant detail.
-- `GET /api/restaurants/{restaurant_id}/menu` supports `category` and
-  `veg_type` (`veg`, `egg`, or `nonveg`).
-- `GET /api/restaurants/{restaurant_id}/menu/{dish_id}` returns one dish and
-  verifies that it belongs to the requested restaurant.
-
-The official dataset has no dish description or category field. Dish
-`description` is therefore `null`, and `category` filters match the existing
-dish name text without creating a replacement field. Dish `available` is derived
-from the restaurant's official `is_open` value because the dataset has no
-per-dish availability field.
-The `city` filter is a case-insensitive partial match so Explore can progressively
-search as a user types.
-
-### Cart
-
-- `GET /api/cart`
-- `POST /api/cart/items` with `{"dish_id":"D0001","quantity":2}` and optional
-  `max_total`
-- `PATCH /api/cart/items/{dish_id}` with `{"quantity":3}` and optional
-  `max_total`
-- `DELETE /api/cart/items/{dish_id}`
-- `DELETE /api/cart`
-
-The backend recalculates every subtotal from the current dish price. A cart can
-contain items from multiple restaurants; `restaurant_groups` contains each
-restaurant's items and subtotal. The flattened `items`, `restaurant_id`, and
-`restaurant_name` fields remain available for existing clients. Cart responses
-also include item subtotal, fees/taxes, final total, profile budget status, and
-any requested cap. The profile budget is a soft guide; `max_total` is a hard
-limit enforced before cart mutations.
-
-### Orders
-
-- `POST /api/orders/preview` returns the backend-calculated checkout preview
-  and a secure, expiring `confirmation_id`; optional `max_total` is a hard cap.
-- `POST /api/orders/confirm` records `standard` or `high_value` approval for an
-  owned checkout confirmation.
-- `POST /api/orders` requires the preview's `confirmation_id` and
-  `confirmed: true`; it clears the cart only after commit.
-- `GET /api/orders` lists the authenticated user's orders.
-- `GET /api/orders/{order_id}` returns one owned order.
-- `GET /api/orders/{order_id}/track` returns the current status.
-- `POST /api/orders/{order_id}/cancel` cancels an eligible order.
-
-Order placement rejects missing/expired confirmations, empty carts, closed
-restaurants, unavailable dishes, and inconsistent cart contents. Orders above
-₹2,000 require standard approval and a second high-value approval. Every
-restaurant represented in the cart must be open at checkout. One order is
-created for the complete cart, with a combined total and a shared order
-lifecycle. Responses include `restaurant_groups`, and each order item stores
-its restaurant id/name as well as immutable dish name, price, quantity, and
-subtotal snapshots.
-
-Order placement and modification timestamps are stored as UTC and serialized
-with an explicit `Z` offset. SQLite removes timezone metadata from stored
-`DateTime(timezone=True)` values; application-generated timestamps use UTC, so
-naive historical SQLite values are interpreted as UTC on API serialization
-without rewriting the stored records. The UI displays `created_at` as the
-placement time and formats it in the browser's local timezone.
-
-The REST and MCP preview endpoints use the same persistent, expiring
-confirmation workflow described below.
-
-## MCP server
-
-The official MCP Python SDK (`mcp 1.30.0`) exposes a stateless Streamable HTTP
-server at `http://127.0.0.1:8000/mcp`. The endpoint is mounted into the existing
-FastAPI application and uses the existing JWT signing secret and active-user
-lookup.
-
-Start the backend:
+Start the server locally:
 
 ```powershell
 cd backend
-uvicorn app.main:app --reload
+$env:JWT_SECRET_KEY="replace-with-at-least-32-random-bytes"
+python -m uvicorn app.main:app --reload
 ```
 
-Create a bearer token through `POST /api/auth/login` or `POST /api/eval/token`.
-Send it as `Authorization: Bearer <JWT>` for every MCP request. Missing,
-malformed, expired, or inactive-user tokens receive a 401 response.
+Connect an MCP client to `http://127.0.0.1:8000/mcp/` with the access token from
+signup, login, or `/api/eval/token`.
 
-Local MCP client configuration example:
+Available MCP tools (all expose typed input and output schemas):
+
+- `search_restaurants`: search and filter restaurants.
+- `get_menu`: retrieve a restaurant menu and dish dietary details.
+- `add_to_cart`: add a dish to the current user's cart.
+- `update_cart_item`, `remove_cart_item`, and `clear_cart`: safely edit the user's
+  single-restaurant cart.
+- `view_cart`: view the current user's cart.
+- `preview_order`: calculate and persist an expiring checkout preview.
+- `acknowledge_high_value_order`: separately acknowledge a high-value checkout warning.
+- `place_order`: place an order only with the returned confirmation ID and `confirmed=true`.
+- `track_order`: retrieve an owned order and its status.
+- `cancel_order`: cancel an eligible owned order.
+- `list_orders`: list orders owned by the authenticated user.
+- `get_usual_orders`: suggest a compatible dish from the user's order history.
+
+Restaurant and menu discovery expose availability and an ETA derived from dish
+preparation time, Haversine distance from the user's saved coordinates (or city
+center), and a delivery buffer. `max_eta` is supported by REST and MCP search.
+Coordinates default for Bengaluru, Mumbai, Delhi, Chennai, Hyderabad, and Pune.
+The configurable `STORE_SIMULATED_TIME` defaults to `13:00` India time for
+deterministic store-hours checks in tests/evaluations; set it to `real` to use
+the current India local time. Overnight opening-hour ranges are supported.
+
+Checkout previews are persistent database confirmations and expire after
+`CONFIRMATION_EXPIRY_SECONDS` (15 minutes by default). The raw confirmation ID
+is returned once to the preview caller (REST or MCP); only a SHA-256 hash is stored. `place_order`
+requires explicit `confirmed=true` and a valid, unconsumed, unexpired preview.
+If the total exceeds ₹2,000 or the user's saved budget, the preview also requires a
+separate acknowledgment through `acknowledge_high_value_order` before the user can
+confirm placement. The user must then separately approve the same preview through
+`place_order`. The REST API exposes the equivalent
+`POST /api/orders/acknowledge-high-value` step. Cart, price, restaurant, address,
+and total changes invalidate stale previews; changes to the saved budget that
+alter the preview warning or high-value requirement also invalidate it.
+Local concurrency and replay protection are verified against SQLite. Live PostgreSQL integration testing remains outstanding for production deployment verification.
+
+Set `CHECKOUT_CONFIRMATION_ENCRYPTION_KEY` to a Fernet key generated with:
+
+```powershell
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+The key must remain server-side and stable across application restarts. Do not reuse
+the JWT or Gemini keys. Keep it in the deployment secret manager and back up the key
+with its database. Legacy `pending_checkouts` rows containing plaintext
+`confirmation_id` in preview JSON are not interpreted as encrypted and are invalidated
+rather than accepted. Pending previews created with this implementation store the
+encrypted ID separately and store a sanitized preview JSON for chat/Gemini.
+Key rotation requires re-encrypting existing pending rows before changing the key;
+otherwise pending placements fail safely because encrypted IDs cannot be decrypted.
+
+At startup, PostgreSQL also runs an idempotent compatibility migration that adds
+`pending_checkouts.encrypted_confirmation_id` if the table exists and the column is
+missing. It invalidates legacy rows whose JSON preview still contains
+`confirmation_id`. It does not delete users, restaurants, dishes, carts, orders,
+conversations, or unrelated pending-checkout records. No live PostgreSQL server
+was available in the test environment, so PostgreSQL migration coverage is
+simulated and structural rather than a live database integration test.
+
+## Gemini chat API
+
+Configure `GEMINI_API_KEYS` (comma-separated), `GEMINI_MODEL`, and `MCP_URL`
+before using the agent. The optional `GEMINI_API_KEY` remains supported as a
+backwards-compatible additional key.
+`GEMINI_MODEL` defaults to `gemini-3.5-flash-lite`. If `MCP_URL` is blank, the
+agent derives its same-process URL from `PORT` as
+`http://127.0.0.1:<PORT>/mcp/`.
+
+Send an authenticated request:
 
 ```json
+POST /api/chat
+Authorization: Bearer <JWT_ACCESS_TOKEN>
 {
-  "mcpServers": {
-    "twiggy": {
-      "url": "http://127.0.0.1:8000/mcp",
-      "headers": {
-        "Authorization": "Bearer <JWT>"
-      }
-    }
-  }
+  "conversation_id": null,
+  "message": "Find vegetarian restaurants in Bengaluru"
 }
 ```
 
-The MCP server currently exposes twelve tools:
+The response contains `conversation_id`, assistant `response`, and optional
+`confirmation_required`, `preview`, `cart`, `cart_action`, `order`, `orders`,
+`tool_trace`, and (when `X-Eval-Trace: true`) Gemini `usage_metadata` fields.
 
-- `search_restaurants`
-  - `search`, `city`, `cuisine`, `vegetarian`, `min_rating`, `price_min`,
-    `price_max`, `page`, `page_size`
-- `get_menu`
-  - required `restaurant_id`; optional `category`, `veg_type`, `page`,
-    `page_size`; results are filtered by the authenticated user's dietary and
-    allergen profile
-- `add_to_cart`
-  - required `dish_id`; optional `quantity` (defaults to 1)
-- `remove_from_cart`
-  - required `dish_id`
-- `set_cart_quantity`
-  - required `dish_id` and exact `quantity`; optional `max_total`
-- `view_cart`
-  - optional `max_total`
-- `preview_order`
-  - optional `max_total`
-  - calculates the current checkout and creates a secure, expiring confirmation
-- `confirm_checkout`
-  - required `confirmation_id`, `approval_type` (`standard` or `high_value`),
-    and `confirmed: true`
-- `place_order`
-  - required `confirmation_id`
-  - required `confirmed: true`
-- `track_order`
-  - required `order_id`
-- `cancel_order`
-  - required `order_id`
-- `list_orders`
-  - no arguments; lists only the authenticated user's orders, newest first
+The streaming endpoint, `POST /api/chat/stream`, emits `text`, `tool_call`,
+`tool_result`, and `meta` server-sent events. The React chat displays a
+collapsible tool trace, offers browser-native speech recognition and spoken
+replies where supported, and keeps a meal-time suggestion and safe usual-order
+shortcut on Home. Order detail tracking also listens to authenticated status
+events at `/api/orders/{order_id}/events` and continues polling as a fallback.
 
-All tool input schemas reject additional properties. The server returns
-structured Pydantic results and reuses the existing restaurant, menu, and cart
-services. It does not accept `user_id` or frontend-supplied prices. Genie chat
-history remains available while navigating between app pages in the same login
-session.
+The agent uses the existing authenticated MCP endpoint and forwards the caller's
+bearer token. Conversations and pending previews are stored by user and
+conversation ID. A pending preview is only placed after a later explicit
+approval referring to that preview; ambiguous language and `maybe later` do not
+place the order. High-value previews require a distinct natural-language
+acknowledgment first, followed by a separate order approval.
+Gemini HTTP 429 and `RESOURCE_EXHAUSTED` responses are retried up to three times
+with 5-, 10-, and 20-second backoffs.
 
-MCP cart and checkout tools reuse the same backend profile validation as REST.
-Dietary and allergen rejections are returned as readable tool errors; Genie
-explains that the rejected dish was not added and can offer a suitable
-alternative. Unknown dish classifications are rejected rather than inferred
-from dish names.
+## Production deployment: Vercel + Render + Neon
 
-### MCP checkout confirmation workflow
+This deployment keeps the existing architecture: one Vercel static frontend and
+one Render FastAPI process that also serves MCP. Neon supplies PostgreSQL. No
+Docker, separate MCP service, or reverse proxy is required for this setup.
 
-`preview_order` uses the authenticated user's cart and profile address, recalculates
-current dish prices and totals, and returns a cryptographically unpredictable
-confirmation ID. The raw ID is returned only to the MCP client. The database
-stores only its SHA-256 hash, exact checkout snapshot, ownership, creation and
-expiry timestamps, and consumption/invalidation state.
+### 1. Create and seed Neon
 
-`CONFIRMATION_EXPIRY_MINUTES` controls the preview lifetime and defaults to 10
-minutes. `place_order` requires a valid confirmation ID, `confirmed: true`,
-and a persisted standard approval recorded by `confirm_checkout`. A generated
-preview is not consent; the backend rejects missing or false confirmation
-indicators.
+Create a Neon PostgreSQL database and keep its connection URL private. Set it as
+Render's `DATABASE_URL`; the backend converts `postgresql://` to
+`postgresql+psycopg://` and requires TLS with `sslmode=require` when the URL
+doesn't already specify an SSL mode. Run `python seed_database.py` once from a
+backend environment configured with that same URL. It refuses to overwrite
+existing restaurants; do not use `--reset` in production. Startup creates
+missing tables and applies the existing compatibility migration; it does not
+reset the database.
 
-Orders above ₹2,000 also require two persisted approvals against that same
-confirmation: `standard` first, followed by a distinct `high_value` approval.
-The profile budget is shown as a soft guide; an explicit `max_total` is a hard
-cap checked before cart mutations, preview approval, and placement.
+### 2. Deploy the backend and integrated MCP endpoint to Render
 
-Before placement, the backend validates confirmation ownership, expiry,
-consumption, cart contents, quantities, prices, restaurant status, dish
-availability, totals, and profile address. Cart mutations invalidate outstanding
-confirmations. Price, address, restaurant, availability, and checkout-total
-changes are detected from the stored snapshot.
-
-Confirmation consumption and order creation occur in one database transaction.
-A conditional database update consumes the confirmation, and a second concurrent
-request cannot consume the same confirmation. If order creation fails, the
-transaction rolls back and the confirmation remains reusable.
-
-`track_order` returns the authenticated user's order details and status.
-`cancel_order` uses the existing order cancellation rules and rejects
-cross-user, delivered, and already cancelled orders.
-
-## Deployment
-
-Set `DATABASE_URL` to a PostgreSQL URL, provide secrets through the deployment
-environment, run `python seed_database.py --reset`, and start with:
+Create one Render web service from the repository with root directory `backend`,
+build command `pip install -r requirements.txt`, and start command:
 
 ```sh
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+uvicorn app.main:app --host 0.0.0.0 --port $PORT
 ```
 
-## Evaluation runner
+Configure the production variables from the table above. At minimum, set
+`APP_ENV=production`, the Neon `DATABASE_URL`, `JWT_SECRET_KEY`,
+`GEMINI_API_KEYS`, `CHECKOUT_CONFIRMATION_ENCRYPTION_KEY`, and the HTTPS MCP
+URLs/host/origin lists for the Render and Vercel domains. Leave `MCP_URL` blank
+to use an internal loopback connection; `PORT` is supplied by Render. Set
+`STORE_SIMULATED_TIME=real`. Configure Render's health check path as
+`/api/health/ready`; `/api/health` remains a liveness-only endpoint.
 
-Run the official intent suite against a running API with a configured Gemini
-key. Start the API from `backend/`, then run one of these commands from that
-directory:
+The MCP endpoint is served by this same process at
+`https://<backend-host>/mcp/` using Streamable HTTP. Public host validation is
+an exact allowlist (including the Render hostname), and production MCP/CORS
+origins must be explicit HTTPS origins. The existing bearer-token verifier still
+checks JWT signature, expiry, access-token type, and active user status; MCP
+tools derive user identity from the token subject. The app's JWTs do not contain
+an MCP resource/audience claim, so SDK resource matching remains disabled for
+compatibility. MCP clients must be given a token obtained from Twiggy; this
+project does not implement an OAuth authorization-code login flow.
 
-```powershell
-python -m evals.run_eval --slice canonical6
-python -m evals.run_eval --slice deduped
-python -m evals.run_eval --slice full40
-```
+### 3. Deploy the frontend to Vercel
 
-`canonical6` selects intent IDs 1–6, `deduped` keeps the first instance of each
-normalized prompt, and `full40` runs all official cases. Set `TWIGGY_API_URL`
-when the API is not at `http://127.0.0.1:8000`. Reports include actual
-responses, MCP traces, confirmation flags, constraint checks, latency, and tool
-counts. Gemini-reported token counts are included; estimated cost is computed
-only when both `GEMINI_INPUT_COST_PER_MILLION_USD` and
-`GEMINI_OUTPUT_COST_PER_MILLION_USD` are configured. Use `--output <path>` to
-save the JSON report.
+Create a Vercel project with root directory `frontend`, build command
+`npm run build`, and output directory `dist`. Set the Vercel build environment
+variable `VITE_API_BASE_URL=https://<backend-host>` (no `/api` suffix), then
+deploy. `VITE_` variables are public; never put server secrets there. Add the
+exact Vercel deployment and custom frontend origins to both Render's
+`CORS_ALLOWED_ORIGINS` and `MCP_ALLOWED_ORIGINS`. If using Vercel preview URLs,
+add each allowed preview origin explicitly rather than using a wildcard.
 
-No live evaluation run has been recorded in this repository yet.
+### 4. Verify the deployment
+
+1. Check `https://<backend-host>/api/health` and `/api/health/ready`.
+2. Load the Vercel app and complete signup/login; confirm profile and restaurant
+   requests reach Render.
+3. Obtain an evaluator-compatible token with `POST
+   https://<backend-host>/api/eval/token` and a JSON body such as
+   `{"diet":"veg","allergens":[],"city":"Vijayawada","budget":500}`. It returns
+   `{"token":"..."}` without signup/login and creates a fresh user for each valid
+   request.
+4. In MCP Inspector, select Streamable HTTP, connect to
+   `https://<backend-host>/mcp/`, and provide
+   `Authorization: Bearer <JWT_ACCESS_TOKEN>`. Discover tools, then exercise
+   restaurant/menu search, cart edits, preview, approval/place, and tracking.
+   The evaluator token can be used to discover tools; use a supported seeded
+   restaurant city for commerce checks.
+5. Test a browser CORS preflight from the configured Vercel origin and verify
+   authenticated chat SSE and order-event SSE.
+
+Production PostgreSQL connectivity and Render/Vercel behavior must be verified
+after deployment; local tests cannot prove the external services are reachable.
+
+## Actual evaluation results
+
+- Score: **38 / 40 passed**.
+- Pass rate: **95.0%**.
+- Constraint violations: 1 ({'refuse_or_alternative': 1}).
+- Passed intent IDs: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 32, 33, 35, 36, 37, 38, 39, 40.
+- Failed intent IDs: 31, 34.
+- Average tool calls: 1.9.
+- Average latency: 18.362 seconds.
+- Prompt/candidate/total tokens: 638371/4839/643213.
+- Estimated Gemini cost: $0.66256600 total; $0.01656415 per case (input $1.0/M, output $5.0/M).
+
+Run from `backend/` with `python scripts/run_eval.py`. The harness uses a 60-second per-intent timeout and defaults to a 6-second delay between intents; configure the delay with `EVAL_PACING_DELAY_SECONDS` or `--pacing-delay`.
+- Full per-intent diagnostics: `backend/evals/latest_report.json`.
 
 ## AI usage log
 
-No AI calls have been made by the application yet.
+The evaluation runner records Gemini prompt, candidate, and total token usage
+when returned by the API. Its USD estimate uses configurable conservative
+input/output rates (`EVAL_INPUT_USD_PER_1M` and `EVAL_OUTPUT_USD_PER_1M`, or
+`--input-usd-per-million` / `--output-usd-per-million`); defaults are $1 and $5
+per million tokens respectively and are assumptions, not a billing statement.
+Only successful API responses that include usage metadata are costed, so
+rate-limited requests without usage metadata may be omitted.
+
+### Connect an external MCP client
+
+Start the backend and obtain an access token from signup/login or
+`POST /api/eval/token`. Configure the client for **Streamable HTTP** at
+`http://127.0.0.1:8000/mcp/` locally (or the configured public HTTPS URL in
+production) and send the HTTP header
+`Authorization: Bearer <JWT_ACCESS_TOKEN>`.
+
+- **Claude Desktop / Claude clients:** Add a remote Streamable HTTP MCP server
+  using that URL and configure the bearer token as an Authorization header in
+  the client’s server authentication settings.
+- **Cursor:** Add the server as an HTTP MCP server in Cursor’s MCP settings (or
+  `.cursor/mcp.json` where supported), using the same URL and Authorization
+  header.
+- **MCP Inspector:** Select Streamable HTTP, connect to the URL, and provide the
+  Authorization bearer header in the Inspector connection settings.
+
+Tokens identify the active Twiggy user. Never put a real production token in a
+shared repository or commit it to client configuration.
 

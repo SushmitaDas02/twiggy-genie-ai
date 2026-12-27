@@ -3,12 +3,14 @@ from datetime import timedelta
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.config import get_settings
 from app.core.security import create_access_token
 from app.database import Base, get_db
+import app.main as main
 from app.main import app
 from app.models.user import User
 
@@ -16,6 +18,7 @@ from app.models.user import User
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "test-only-signing-secret-not-for-production")
+    monkeypatch.setenv("APP_ENV", "development")
     get_settings.cache_clear()
     test_engine = create_engine(
         "sqlite://",
@@ -70,7 +73,7 @@ def test_successful_registration_hashes_password(client: TestClient):
     payload = response.json()
     assert payload["token_type"] == "bearer"
     assert payload["user"]["email"] == "test@example.com"
-    assert payload["user"]["allergens"] == ["peanut"]
+    assert payload["user"]["allergens"] == ["peanuts"]
     assert payload["user"]["default_budget"] == 500
     assert payload["user"]["id"]
     with app.state.test_session() as db:
@@ -154,7 +157,7 @@ def test_authenticated_user_can_update_profile(client: TestClient):
 
     assert response.status_code == 200
     assert response.json()["diet"] == "jain"
-    assert response.json()["allergens"] == ["tree_nut", "peanut"]
+    assert response.json()["allergens"] == ["tree nuts", "peanuts"]
     assert response.json()["city"] == "Mysuru"
     assert response.json()["default_budget"] == 750
 
@@ -216,46 +219,20 @@ def test_each_evaluation_request_creates_a_fresh_user(client: TestClient):
     assert first_profile["default_budget"] == 650
 
 
-def test_evaluation_contract_canonicalizes_profile_and_keeps_tokens_isolated(
-    client: TestClient,
-):
-    body = {
-        "diet": "  Vegetarian ",
-        "allergens": [" Peanuts ", "MILK products", "nuts"],
-        "city": " bangalore ",
-        "budget": 0,
-    }
+def test_evaluation_token_defaults_optional_profile_fields(client: TestClient):
+    response = client.post("/api/eval/token", json={})
 
-    first_token = client.post("/api/eval/token", json=body).json()["token"]
-    second_token = client.post("/api/eval/token", json=body).json()["token"]
-    first_profile = client.get(
+    assert response.status_code == 201
+    profile = client.get(
         "/api/auth/me",
-        headers=auth_header(first_token),
+        headers=auth_header(response.json()["token"]),
     ).json()
-    second_profile = client.get(
-        "/api/auth/me",
-        headers=auth_header(second_token),
-    ).json()
-
-    assert first_profile["id"] != second_profile["id"]
-    assert first_profile["diet"] == "veg"
-    assert first_profile["allergens"] == ["peanut", "dairy", "tree_nut"]
-    assert first_profile["city"] == "Bengaluru"
-    assert first_profile["default_budget"] == 0
-
-    first_users_cart = client.get(
-        "/api/cart",
-        headers=auth_header(first_token),
-    )
-    second_users_cart = client.get(
-        "/api/cart",
-        headers=auth_header(second_token),
-    )
-    assert first_users_cart.status_code == 200
-    assert first_users_cart.json()["profile_budget"] == 0
-    assert first_users_cart.json()["items"] == []
-    assert second_users_cart.status_code == 200
-    assert second_users_cart.json()["items"] == []
+    assert profile["diet"] == "veg"
+    assert profile["allergens"] == []
+    assert profile["city"] == "Bengaluru"
+    assert profile["default_budget"] == 2000
+    assert profile["lat"] == pytest.approx(12.9716)
+    assert profile["lng"] == pytest.approx(77.5946)
 
 
 def test_evaluation_token_authenticates_against_me(client: TestClient):
@@ -283,3 +260,42 @@ def test_profile_validation_rejects_invalid_diet_and_budget(client: TestClient):
     )
 
     assert response.status_code == 422
+
+
+def test_health_readiness_checks_database_and_cors_preflight(client: TestClient):
+    cors_middleware = next(
+        middleware
+        for middleware in app.user_middleware
+        if middleware.cls.__name__ == "CORSMiddleware"
+    )
+    allowed_origin = cors_middleware.kwargs["allow_origins"][0]
+    ready = client.get("/api/health/ready")
+    preflight = client.options(
+        "/api/chat/stream",
+        headers={
+            "Origin": allowed_origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+
+    assert ready.status_code == 200
+    assert ready.json() == {"status": "ready", "database": "ok"}
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == allowed_origin
+    assert "authorization" in preflight.headers["access-control-allow-headers"].lower()
+
+
+def test_health_readiness_returns_generic_error_when_database_is_unavailable(
+    client: TestClient,
+    monkeypatch,
+):
+    def fail_connection():
+        raise SQLAlchemyError("connection details must not be exposed")
+
+    monkeypatch.setattr(main, "check_database_connection", fail_connection)
+
+    response = client.get("/api/health/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Database is not ready"}

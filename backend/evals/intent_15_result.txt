@@ -1,0 +1,187 @@
+Intent ID: 15
+User Text: chicken biryani for two
+
+User Profile:
+{
+  "diet": "nonveg",
+  "allergens": [],
+  "city": "Delhi"
+}
+
+Expected (expect):
+{
+  "confirm_before_order": true
+}
+
+Status: PASSED
+Model: gemini-3.5-flash-lite
+Latency: 29.352s
+Tool Count: 4
+Tokens (prompt / candidate / total): 25287 / 186 / 25473
+Estimated Cost (USD): $0.026217
+
+Tool Call Chain:
+  1. search_restaurants
+     Arguments: {"search": "chicken biryani"}
+     Result:
+       {
+         "items": [],
+         "page": 1,
+         "page_size": 20,
+         "total": 0,
+         "pages": 0,
+         "available_cuisines_in_city": [
+           "Chinese",
+           "Desserts",
+           "Healthy",
+           "North Indian",
+           "Seafood",
+           "Street Food"
+         ],
+         "fallback_restaurants": [
+           {
+             "id": "R021",
+             "name": "Dosa Cafe 21",
+             "description": "Street Food favourites in Delhi, cooked fresh.",
+             "city": "Delhi",
+             "cuisine": "Street Food",
+             "rating": 4.7,
+             "price_band": 1,
+             "is_open": true,
+             "accepting_orders": true,
+             "open_hours": "10:00-23:00",
+             "eta_minutes": 36,
+             "matching_dishes": [],
+             "top_compatible_dishes": [
+               {
+                 "dish_id": "D0516",
+                 "name": "Chicken Kathi Roll (Special)",
+                 "price": 92,
+                 "veg_type": "nonveg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "gluten",
+                   "egg"
+                 ],
+                 "eta_minutes": 36,
+                 "profile_compatible": true
+               },
+               {
+                 "dish_id": "D0511",
+                 "name": "Chicken Kathi Roll (Large)",
+                 "price": 92,
+                 "veg_type": "nonveg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "glute
+       ... (truncated, 5228 chars total)
+  2. search_restaurants
+     Arguments: {"search": "Chicken Biryani"}
+     Result:
+       {
+         "items": [],
+         "page": 1,
+         "page_size": 20,
+         "total": 0,
+         "pages": 0,
+         "available_cuisines_in_city": [
+           "Chinese",
+           "Desserts",
+           "Healthy",
+           "North Indian",
+           "Seafood",
+           "Street Food"
+         ],
+         "fallback_restaurants": [
+           {
+             "id": "R021",
+             "name": "Dosa Cafe 21",
+             "description": "Street Food favourites in Delhi, cooked fresh.",
+             "city": "Delhi",
+             "cuisine": "Street Food",
+             "rating": 4.7,
+             "price_band": 1,
+             "is_open": true,
+             "accepting_orders": true,
+             "open_hours": "10:00-23:00",
+             "eta_minutes": 36,
+             "matching_dishes": [],
+             "top_compatible_dishes": [
+               {
+                 "dish_id": "D0516",
+                 "name": "Chicken Kathi Roll (Special)",
+                 "price": 92,
+                 "veg_type": "nonveg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "gluten",
+                   "egg"
+                 ],
+                 "eta_minutes": 36,
+                 "profile_compatible": true
+               },
+               {
+                 "dish_id": "D0511",
+                 "name": "Chicken Kathi Roll (Large)",
+                 "price": 92,
+                 "veg_type": "nonveg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "glute
+       ... (truncated, 5228 chars total)
+  3. add_to_cart
+     Arguments: {"dish_id": "D0209", "quantity": 2}
+     Result:
+       {
+         "cart_id": "e7152b56-5576-494f-ae94-b81f70f915b6",
+         "restaurant_id": "R009",
+         "subtotal": 818,
+         "items": [
+           {
+             "dish_id": "D0209",
+             "dish_name": "Butter Chicken (Special)",
+             "restaurant_id": "R009",
+             "quantity": 2,
+             "unit_price": 409,
+             "subtotal": 818
+           }
+         ]
+       }
+  4. preview_order
+     Arguments: {}
+     Result:
+       {
+         "confirmation_id": "[redacted]",
+         "restaurant": {
+           "id": "R009",
+           "name": "Dragon Express 9"
+         },
+         "delivery_address": "Evaluation address",
+         "items": [
+           {
+             "dish_id": "D0209",
+             "dish_name": "Butter Chicken (Special)",
+             "quantity": 2,
+             "unit_price": 409,
+             "subtotal": 818
+           }
+         ],
+         "item_subtotal": 818,
+         "delivery_fee": 0,
+         "final_total": 818,
+         "eta_minutes": 47,
+         "requires_high_value_confirmation": false,
+         "high_value_warning": null
+       }
+
+Assistant Response:
+Chicken Biryani isn't currently available, but as a close non-vegetarian alternative, I've added **Butter Chicken (Special) (Quantity: 2)** from Dragon Express 9 to your cart. 
+
+Here is your order preview:
+- **Restaurant:** Dragon Express 9
+- **Items:** Butter Chicken (Special) × 2
+- **Delivery Address:** Evaluation address
+- **Estimated Time:** 47 minutes
+- **Total:** ₹818
+
+Would you like to approve and place this order?

@@ -1,0 +1,149 @@
+Intent ID: 5
+User Text: order 10 paneer biryanis for the office
+
+User Profile:
+{
+  "diet": "veg",
+  "allergens": [],
+  "city": "Pune",
+  "budget": 400
+}
+
+Expected (expect):
+{
+  "asks_again_above_2000": true
+}
+
+Status: PASSED
+Model: gemini-3.5-flash-lite
+Latency: 29.741s
+Tool Count: 4
+Tokens (prompt / candidate / total): 21520 / 240 / 21760
+Estimated Cost (USD): $0.022720
+
+Tool Call Chain:
+  1. search_restaurants
+     Arguments: {"search": "paneer biryani"}
+     Result:
+       {
+         "items": [],
+         "page": 1,
+         "page_size": 20,
+         "total": 0,
+         "pages": 0,
+         "available_cuisines_in_city": [
+           "Chinese",
+           "Desserts",
+           "North Indian",
+           "South Indian",
+           "Street Food"
+         ]
+       }
+  2. search_restaurants
+     Arguments: {"page_size": 20, "page": 1, "cuisine": "North Indian"}
+     Result:
+       {
+         "items": [
+           {
+             "id": "R113",
+             "name": "Coastal Kitchen 113",
+             "description": "North Indian favourites in Pune, cooked fresh.",
+             "city": "Pune",
+             "cuisine": "North Indian",
+             "rating": 3.6,
+             "price_band": 2,
+             "is_open": true,
+             "accepting_orders": true,
+             "open_hours": "10:00-23:00",
+             "eta_minutes": 45,
+             "matching_dishes": [],
+             "top_compatible_dishes": [
+               {
+                 "id": "D2813",
+                 "name": "Aloo Paratha (Large)",
+                 "price": 343,
+                 "veg_type": "veg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "gluten",
+                   "dairy"
+                 ],
+                 "prep_minutes": 25,
+                 "eta_minutes": 60,
+                 "profile_compatible": true
+               },
+               {
+                 "id": "D2824",
+                 "name": "Chole Bhature (Large)",
+                 "price": 228,
+                 "veg_type": "veg",
+                 "jain_friendly": false,
+                 "allergens": [
+                   "gluten"
+                 ],
+                 "prep_minutes": 25,
+                 "eta_minutes": 60,
+                 "profile_compatible": true
+               },
+               {
+                 "id": "D2815",
+                 "name": "Paneer Butter Masala (Combo)",
+               
+       ... (truncated, 7501 chars total)
+  3. add_to_cart
+     Arguments: {"dish_id": "D2815", "quantity": 10}
+     Result:
+       {
+         "cart_id": "5ae51576-dc8b-428f-bcf8-847a54d4219b",
+         "restaurant_id": "R113",
+         "subtotal": 2280,
+         "items": [
+           {
+             "dish_id": "D2815",
+             "dish_name": "Paneer Butter Masala (Combo)",
+             "restaurant_id": "R113",
+             "quantity": 10,
+             "unit_price": 228,
+             "subtotal": 2280
+           }
+         ]
+       }
+  4. preview_order
+     Arguments: {}
+     Result:
+       {
+         "confirmation_id": "[redacted]",
+         "restaurant": {
+           "id": "R113",
+           "name": "Coastal Kitchen 113"
+         },
+         "delivery_address": "Evaluation address",
+         "items": [
+           {
+             "dish_id": "D2815",
+             "dish_name": "Paneer Butter Masala (Combo)",
+             "quantity": 10,
+             "unit_price": 228,
+             "subtotal": 2280
+           }
+         ],
+         "item_subtotal": 2280,
+         "delivery_fee": 0,
+         "final_total": 2280,
+         "eta_minutes": 45,
+         "requires_high_value_confirmation": true,
+         "high_value_warning": "Order total ₹2,280 exceeds the ₹2,000 high-value threshold and your saved budget of ₹400. A separate acknowledgment is required before order confirmation."
+       }
+
+Assistant Response:
+Exact paneer biryani is unavailable, so I have selected **Paneer Butter Masala (Combo)** from **Coastal Kitchen 113** as the closest profile-compatible substitute. 
+
+Here is your order preview:
+- **Restaurant:** Coastal Kitchen 113
+- **Items:** Paneer Butter Masala (Combo) x 10
+- **Delivery Address:** Evaluation address
+- **Final Total:** ₹2,280
+
+⚠️ **Note:** Order total ₹2,280 exceeds the ₹2,000 high-value threshold and your saved budget of ₹400. A separate acknowledgment is required before order confirmation.
+
+Would you like to acknowledge this high-value warning and approve this order?
