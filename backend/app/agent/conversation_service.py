@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 from google.genai import types
-from sqlalchemy import select
+from sqlalchemy import literal_column, select
 from sqlalchemy.orm import Session
 
 from app.agent.gemini_service import GeminiService
@@ -480,11 +480,20 @@ class AgentConversationService:
         self.db.commit()
 
     def _history(self, conversation: Conversation) -> list[dict]:
+        dialect_name = self.db.get_bind().dialect.name
+        tie_breaker = (
+            literal_column("rowid").desc()
+            if dialect_name == "sqlite"
+            else ConversationMessage.id.desc()
+        )
         messages = list(
             self.db.scalars(
                 select(ConversationMessage)
                 .where(ConversationMessage.conversation_id == conversation.id)
-                .order_by(ConversationMessage.created_at.desc())
+                .order_by(
+                    ConversationMessage.created_at.desc(),
+                    tie_breaker,
+                )
                 .limit(self.max_history_messages)
             )
         )
